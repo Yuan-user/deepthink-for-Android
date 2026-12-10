@@ -1,0 +1,9 @@
+# 构建产物
+.gradle/
+.kotlin/
+build/
+local.properties
+*.iml
+.idea/
+# 生成的 APK 只保留根目录那份
+app/build/

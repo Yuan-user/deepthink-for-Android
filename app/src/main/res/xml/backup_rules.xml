@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只备份会话记录，避免把备份恢复成别的设备上的数据 -->
+<full-backup-content>
+    <include domain="file" path="session.json" />
+</full-backup-content>
