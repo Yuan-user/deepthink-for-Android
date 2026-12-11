@@ -269,12 +269,21 @@ class MainActivity : Activity() {
         title.setPadding(dp(this, 10f), 0, 0, 0)
         bar.addView(title)
 
-        val sub = text(" · deepthink", 12f, C_TEXT_FAINT)
-        sub.isClickable = true
-        sub.setPadding(dp(this, 4f), dp(this, 4f), dp(this, 4f), dp(this, 4f))
-        sub.setOnClickListener { showModePicker() }
-        modeChip = sub
-        bar.addView(sub)
+        // 思考方式入口：做成带底色的胶囊按钮，一眼能看出可点
+        val chip = TextView(this)
+        chip.textSize = 12f
+        chip.typeface = Typeface.DEFAULT_BOLD
+        chip.gravity = Gravity.CENTER
+        chip.setPadding(dp(this, 12f), dp(this, 7f), dp(this, 12f), dp(this, 7f))
+        chip.isClickable = true
+        chip.isFocusable = true
+        chip.setOnClickListener { showModePicker() }
+        modeChip = chip
+        val chipParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        chipParams.marginStart = dp(this, 10f)
+        bar.addView(chip, chipParams)
 
         val spacer = View(this)
         bar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
@@ -675,8 +684,11 @@ class MainActivity : Activity() {
         updateNav()
     }
 
+    /** 「必须先完成任务」只约束 deepthink 模式；AI 模式（DeepSeek / 公益版）不受影响。 */
+    private fun isSelfMode(): Boolean = settings.mode == ThinkingMode.SELF
+
     private fun refreshSessionCopy() {
-        val blocked = session.blocked
+        val blocked = session.blocked && isSelfMode()
         banner.visibility = if (blocked) View.VISIBLE else View.GONE
         bannerLabel.text = session.holdPrompt
         questionInput.isEnabled = !blocked
@@ -686,7 +698,11 @@ class MainActivity : Activity() {
             questionInput.setText("")
             sendQuestionButton.text = "先完成任务"
         } else {
-            questionHint.text = "提问后需要先完成思考任务"
+            questionHint.text = when (settings.mode) {
+                ThinkingMode.DEEPSEEK -> "DeepSeek 会直接回答（消耗余额）"
+                ThinkingMode.PUBLIC -> "公益版：不联网，用预设话术回复"
+                else -> "提问后需要先完成思考任务"
+            }
             questionHint.setTextColor(C_TEXT_FAINT)
             questionInput.isEnabled = true
             sendQuestionButton.text = "发送"
@@ -887,8 +903,16 @@ class MainActivity : Activity() {
     }
 
     private fun refreshStatus() {
-        statusDot.setTextColor(if (session.blocked) C_WARN else C_OK)
-        statusLabel.text = session.statusText()
+        statusDot.setTextColor(if (session.blocked && isSelfMode()) C_WARN else C_OK)
+        statusLabel.text = if (isSelfMode()) {
+            session.statusText()
+        } else if (waitingReply) {
+            "正在等 DeepSeek 回复……"
+        } else {
+            "AI 模式 · 直接回答 · 任务队列 ${
+                if (session.pendingTasks.isEmpty()) "空" else "还有 ${session.pendingTasks.size} 个（回 deepthink 处理）"
+            }"
+        }
     }
 
     private fun setStatus(message: String, color: Int) {
@@ -939,7 +963,7 @@ class MainActivity : Activity() {
     }
 
     private fun sendQuestion() {
-        if (session.blocked) {
+        if (session.blocked && isSelfMode()) {
             setStatus("先完成当前任务再提问", C_WARN)
             showPage(PAGE_TASK)
             return
@@ -979,6 +1003,10 @@ class MainActivity : Activity() {
             submitToDeepSeek(text)
             return
         }
+        if (settings.mode == ThinkingMode.PUBLIC) {
+            submitToPublic(text)
+            return
+        }
         try {
             session.submitQuestion(text)
         } catch (e: Exception) {
@@ -992,6 +1020,29 @@ class MainActivity : Activity() {
         refreshSessionCopy()
         refreshStatus()
         setStatus("问题已记下 —— 但回答得你自己写。去「任务」作答吧。", C_OK)
+    }
+
+    /** 公益版：不联网，用预设话术回复，回复里标注「公益版」。 */
+    private fun submitToPublic(question: String) {
+        try {
+            session.submitQuestion(question)
+        } catch (e: Exception) {
+            setStatus(e.message ?: "提问失败", C_WARN)
+            return
+        }
+        questionInput.setText("")
+        cancelInlineQuestion(clear = false)
+        renderTranscript()
+        refreshSessionCopy()
+        refreshStatus()
+        // 模拟一点「思考时间」，并明确标注这是公益版
+        val seconds = 1.2 + (question.length % 7) * 0.3
+        session.addAiReply("（deepseek 公益版）" + PublicMode.nextLine(), seconds)
+        renderTranscript()
+        refreshSessionCopy()
+        refreshTaskCard()
+        refreshStatus()
+        setStatus("公益版回复：算力有限，凑合看吧", C_OK)
     }
 
     /** DeepSeek 模式：把问题发给 API，收到后以「已深度思考X秒：」回复写回会话。 */
@@ -1132,6 +1183,7 @@ class MainActivity : Activity() {
 
     private fun showMenu() {
         val items = arrayOf(
+            "思考方式",
             "导出记录（Markdown）",
             "修改提示语",
             "清空会话",
@@ -1141,9 +1193,10 @@ class MainActivity : Activity() {
             .setTitle(APP_TITLE)
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> exportTranscript()
-                    1 -> editHoldPrompt()
-                    2 -> confirmClear()
+                    0 -> showModePicker()
+                    1 -> exportTranscript()
+                    2 -> editHoldPrompt()
+                    3 -> confirmClear()
                     else -> showAbout()
                 }
             }
@@ -1320,17 +1373,30 @@ class MainActivity : Activity() {
 
         val segSelf = TextView(this)
         val segDeepSeek = TextView(this)
-        for (seg in listOf(segSelf, segDeepSeek)) {
+        val segPublic = TextView(this)
+        for (seg in listOf(segSelf, segDeepSeek, segPublic)) {
             seg.gravity = Gravity.CENTER
-            seg.textSize = 14f
+            seg.textSize = 13f
             seg.typeface = Typeface.DEFAULT_BOLD
             seg.setPadding(0, dpF(9), 0, dpF(9))
             seg.isClickable = true
         }
         segSelf.text = "deepthink"
         segDeepSeek.text = "DeepSeek"
-        segmented.addView(segSelf, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        segmented.addView(segDeepSeek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        segPublic.text = "公益版"
+        for (seg in listOf(segSelf, segDeepSeek, segPublic)) {
+            segmented.addView(seg, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+
+        // 介绍文案：deepthink / 公益版 各一句，DeepSeek 用 box 里的
+        val selfDesc = text(DESC_SELF, 13f, C_TEXT_DIM)
+        selfDesc.setPadding(dpF(2), dpF(12), dpF(2), dpF(4))
+        content.addView(selfDesc)
+
+        val publicDesc = text(DESC_PUBLIC, 13f, C_TEXT_DIM)
+        publicDesc.setPadding(dpF(2), dpF(12), dpF(2), dpF(4))
+        publicDesc.visibility = View.GONE
+        content.addView(publicDesc)
 
         // DeepSeek 的详细设置（选中时才展开）
         val deepSeekBox = LinearLayout(this)
@@ -1340,6 +1406,23 @@ class MainActivity : Activity() {
         )
         boxParams.topMargin = dpF(12)
         content.addView(deepSeekBox, boxParams)
+
+        val publicBox = LinearLayout(this)
+        publicBox.orientation = LinearLayout.VERTICAL
+        content.addView(publicBox, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(4) })
+        val publicCard = LinearLayout(this)
+        publicCard.orientation = LinearLayout.VERTICAL
+        publicCard.background = rounded(C_BG_CARD, 12f, C_BORDER)
+        publicCard.setPadding(dpF(14), dpF(12), dpF(14), dpF(12))
+        publicBox.addView(publicCard)
+        publicCard.addView(text("deepseek 公益版（bushi）", 14f, C_TEXT, bold = true))
+        publicCard.addView(text(
+            "不联网、不调用任何 API，用预设话术应付提问。\n纯演示用，回复会标注「公益版」。",
+            12f, C_TEXT_FAINT
+        ))
+        publicBox.visibility = View.GONE
 
         var selectedModel = settings.model
 
@@ -1356,20 +1439,16 @@ class MainActivity : Activity() {
             card.orientation = LinearLayout.VERTICAL
             card.setPadding(dpF(14), dpF(12), dpF(14), dpF(12))
             card.isClickable = true
-            val name = text(DeepSeekModel.label(model), 14f, C_TEXT, bold = true)
-            card.addView(name)
-            val hint = text(
-                if (model == DeepSeekModel.REASONER) "带推理过程，慢一点但更细" else "速度快，适合大多数提问",
-                12f, C_TEXT_FAINT
-            )
-            card.addView(hint)
+            // 大字用官网叫法（V4.1 Flash / V4 Pro），小字标真实 API 模型名
+            card.addView(text(DeepSeekModel.shortLabel(model), 14f, C_TEXT, bold = true))
+            card.addView(text(DeepSeekModel.subtitle(model), 12f, C_TEXT_FAINT))
             card.tag = model
             return card
         }
-        val cardChat = makeModelCard(DeepSeekModel.CHAT)
-        val cardReasoner = makeModelCard(DeepSeekModel.REASONER)
-        modelRow.addView(cardChat, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        modelRow.addView(cardReasoner, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dpF(8) })
+        val cardFlash = makeModelCard(DeepSeekModel.FLASH)
+        val cardPro = makeModelCard(DeepSeekModel.PRO)
+        modelRow.addView(cardFlash, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        modelRow.addView(cardPro, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dpF(8) })
 
         // 思考深度
         val depthTitle = text("思考深度", 13f, C_TEXT_DIM)
@@ -1459,7 +1538,7 @@ class MainActivity : Activity() {
         balanceCard.addView(balanceDetail)
 
         fun paintModelCards() {
-            for ((card, model) in listOf(cardChat to DeepSeekModel.CHAT, cardReasoner to DeepSeekModel.REASONER)) {
+            for ((card, model) in listOf(cardFlash to DeepSeekModel.FLASH, cardPro to DeepSeekModel.PRO)) {
                 val on = model == selectedModel
                 card.background = if (on) rounded(C_ACCENT_DEEP, 12f, C_ACCENT)
                 else rounded(C_BG_CARD, 12f, C_BORDER)
@@ -1478,8 +1557,8 @@ class MainActivity : Activity() {
             }
         }
 
-        cardChat.setOnClickListener { selectedModel = DeepSeekModel.CHAT; paintModelCards() }
-        cardReasoner.setOnClickListener { selectedModel = DeepSeekModel.REASONER; paintModelCards() }
+        cardFlash.setOnClickListener { selectedModel = DeepSeekModel.FLASH; paintModelCards() }
+        cardPro.setOnClickListener { selectedModel = DeepSeekModel.PRO; paintModelCards() }
         for (v in depthViews) {
             v.setOnClickListener {
                 if (DeepSeekModel.supportsReasoning(selectedModel)) {
@@ -1489,17 +1568,29 @@ class MainActivity : Activity() {
             }
         }
 
+        var pendingMode = settings.mode
+
         fun applyMode(mode: String) {
-            val self = mode != ThinkingMode.DEEPSEEK
-            segSelf.setTextColor(if (self) C_TEXT else C_TEXT_DIM)
-            segSelf.background = if (self) rounded(C_BG_ELEVATED, 9f, null) else null
-            segDeepSeek.setTextColor(if (!self) C_TEXT else C_TEXT_DIM)
-            segDeepSeek.background = if (!self) rounded(C_BG_ELEVATED, 9f, null) else null
-            deepSeekBox.visibility = if (self) View.GONE else View.VISIBLE
+            pendingMode = mode
+            for ((seg, value) in listOf(
+                segSelf to ThinkingMode.SELF,
+                segDeepSeek to ThinkingMode.DEEPSEEK,
+                segPublic to ThinkingMode.PUBLIC,
+            )) {
+                val on = mode == value
+                seg.setTextColor(if (on) C_TEXT else C_TEXT_DIM)
+                seg.background = if (on) rounded(C_BG_ELEVATED, 9f, null) else null
+            }
+            deepSeekBox.visibility = if (mode == ThinkingMode.DEEPSEEK) View.VISIBLE else View.GONE
+            publicBox.visibility = if (mode == ThinkingMode.PUBLIC) View.VISIBLE else View.GONE
+            // 介绍文案跟随模式
+            selfDesc.visibility = if (mode == ThinkingMode.SELF) View.VISIBLE else View.GONE
+            publicDesc.visibility = if (mode == ThinkingMode.PUBLIC) View.VISIBLE else View.GONE
         }
 
         segSelf.setOnClickListener { applyMode(ThinkingMode.SELF) }
         segDeepSeek.setOnClickListener { applyMode(ThinkingMode.DEEPSEEK) }
+        segPublic.setOnClickListener { applyMode(ThinkingMode.PUBLIC) }
 
         applyMode(settings.mode)
         paintModelCards()
@@ -1509,11 +1600,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setView(content)
             .setPositiveButton("保存") { _, _ ->
-                val chosen = if (deepSeekBox.visibility == View.VISIBLE) {
-                    ThinkingMode.DEEPSEEK
-                } else {
-                    ThinkingMode.SELF
-                }
+                val chosen = pendingMode
                 settings.apiKey = keyInput.text.toString()
                 settings.model = selectedModel
                 settings.mode = chosen
@@ -1558,8 +1645,18 @@ class MainActivity : Activity() {
     /** 把当前思考方式反映到顶栏和界面状态。 */
     private fun applyModeToUi() {
         if (::modeChip.isInitialized) {
-            modeChip.text = if (settings.mode == ThinkingMode.DEEPSEEK) " · DeepSeek" else " · deepthink"
-            modeChip.setTextColor(if (settings.mode == ThinkingMode.DEEPSEEK) C_ACCENT else C_TEXT_FAINT)
+            val mode = settings.mode
+            modeChip.text = when (mode) {
+                ThinkingMode.DEEPSEEK -> "DeepSeek ▾"
+                ThinkingMode.PUBLIC -> "公益版 ▾"
+                else -> "deepthink ▾"
+            }
+            modeChip.setTextColor(if (mode == ThinkingMode.SELF) C_TEXT else Color.WHITE)
+            modeChip.background = if (mode == ThinkingMode.SELF) {
+                ripple(C_BG_ELEVATED)
+            } else {
+                ripple(C_ACCENT_DEEP)
+            }
         }
         refreshSessionCopy()
         updateNav()
@@ -1592,6 +1689,9 @@ class MainActivity : Activity() {
             "6. 本软件按 MIT 许可「按原样」提供，不附带任何明示或暗示的担保，" +
             "作者不对因使用本软件造成的任何后果承担责任。" +
             "如不同意以上条款，请停止使用并卸载。"
+
+        private const val DESC_SELF = "嘿 bro 我突然发现大脑可以用来思考"
+        private const val DESC_PUBLIC = "嘿 bro 我发现这玩意比大脑反应快多了"
 
         private const val REQUEST_EXPORT = 1001
         private const val STATE_PAGE = "page"

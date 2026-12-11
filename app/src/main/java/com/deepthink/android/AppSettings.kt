@@ -16,9 +16,12 @@ object ThinkingMode {
 
     /** 调用 DeepSeek API，由 AI 回答 */
     const val DEEPSEEK = "deepseek"
+
+    /** 公益版（演示）：不联网，用预设话术回复 */
+    const val PUBLIC = "public"
 }
 
-/** 思考深度：对应 DeepSeek 的 reasoning_effort；"none" 表示不思考 */
+/** 思考深度：对应 DeepSeek 的 reasoning_effort；"none" 表示关掉 thinking */
 object ThinkingDepth {
     const val NONE = "none"
     const val LOW = "low"
@@ -32,26 +35,40 @@ object ThinkingDepth {
         else -> "不思考"
     }
 
-    /** 翻译成 DeepSeek API 的 reasoning_effort 参数；不思考返回 null（不传）。 */
+    /** 翻译成 DeepSeek API 的 reasoning_effort 参数（只接受 low/high/max）；不思考返回 null。 */
     fun toReasoningEffort(depth: String): String? = when (depth) {
         LOW -> "low"
-        HIGH, MAX -> "high"
+        HIGH -> "high"
+        MAX -> "max"
         else -> null
     }
+
+    /** 不思考时要显式关掉 thinking（模型默认是开着的）。 */
+    fun disabled(depth: String): Boolean = depth == NONE
 }
 
-/** DeepSeek 模型 */
+/** DeepSeek 模型（名称以官方文档为准，见 api-docs.deepseek.com/quick_start/pricing） */
 object DeepSeekModel {
-    const val CHAT = "deepseek-chat"
-    const val REASONER = "deepseek-reasoner"
+    /** deepseek-flash = DeepSeek-V4.1-Flash-1017 */
+    const val FLASH = "deepseek-flash"
 
-    fun label(model: String): String = when (model) {
-        REASONER -> "deepseek-reasoner（带推理）"
-        else -> "deepseek-chat（快速）"
+    /** deepseek-v4-pro = DeepSeek-V4-Pro-0813 */
+    const val PRO = "deepseek-v4-pro"
+
+    /** 界面上的短名 */
+    fun shortLabel(model: String): String = when (model) {
+        PRO -> "V4 Pro"
+        else -> "V4.1 Flash"
     }
 
-    /** 只有 reasoner 支持思考深度参数。 */
-    fun supportsReasoning(model: String): Boolean = model == REASONER
+    /** 副标题：API 模型名 + 特点 */
+    fun subtitle(model: String): String = when (model) {
+        PRO -> "deepseek-v4-pro · 更强推理"
+        else -> "deepseek-flash · 更快"
+    }
+
+    /** 两个模型都支持思考模式（V4 起默认开启）。 */
+    fun supportsReasoning(model: String): Boolean = true
 }
 
 class AppSettings(context: Context) {
@@ -71,7 +88,7 @@ class AppSettings(context: Context) {
 
     /** 选中的 DeepSeek 模型 */
     var model: String
-        get() = prefs.getString(KEY_MODEL, DeepSeekModel.CHAT) ?: DeepSeekModel.CHAT
+        get() = prefs.getString(KEY_MODEL, DeepSeekModel.FLASH) ?: DeepSeekModel.FLASH
         set(value) = prefs.edit().putString(KEY_MODEL, value).apply()
 
     /** 思考深度 */

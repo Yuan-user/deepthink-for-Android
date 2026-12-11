@@ -162,10 +162,11 @@ class DeepSeekClient(private val settings: AppSettings) {
             .put("model", model)
             .put("messages", messages)
             .put("stream", false)
-        ThinkingDepth.toReasoningEffort(depth)?.let {
-            if (DeepSeekModel.supportsReasoning(model)) {
-                body.put("reasoning_effort", it)
-            }
+        // V4 起默认开 thinking；「不思考」要显式关掉，其余传 reasoning_effort（low/high/max）
+        if (ThinkingDepth.disabled(depth)) {
+            body.put("thinking", JSONObject().put("type", "disabled"))
+        } else {
+            ThinkingDepth.toReasoningEffort(depth)?.let { body.put("reasoning_effort", it) }
         }
         if (maxTokens != null) body.put("max_tokens", maxTokens)
 
