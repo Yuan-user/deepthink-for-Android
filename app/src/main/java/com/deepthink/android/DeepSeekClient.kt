@@ -1,0 +1,227 @@
+/*
+ * DeepSeek API 客户端（OpenAI 兼容接口）。
+ *
+ * 只用系统自带的 HttpURLConnection，不引第三方库。
+ * 在后台线程调用，结果通过回调送回主线程。
+ */
+package com.deepthink.android
+
+import android.os.Handler
+import android.os.Looper
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+
+/** 账户余额 */
+data class BalanceInfo(
+    val available: Boolean,
+    val total: String,
+    val currency: String,
+    val granted: String,
+)
+
+/** 一次请求的结果 */
+data class DeepSeekReply(
+    val content: String,
+    val reasoning: String?,
+    val elapsedSeconds: Double,
+)
+
+class DeepSeekClient(private val settings: AppSettings) {
+
+    private val main = Handler(Looper.getMainLooper())
+
+    /** 发了哪些请求，用于拼接多轮上下文 */
+    private val history = mutableListOf<Pair<String, String>>()
+
+    fun clearHistory() {
+        history.clear()
+    }
+
+    /**
+     * 向 DeepSeek 提问。
+     * [onSuccess] / [onError] 都在主线程回调。
+     */
+    fun ask(question: String, onSuccess: (DeepSeekReply) -> Unit, onError: (String) -> Unit) {
+        val key = settings.apiKey
+        if (key.isBlank()) {
+            onError("还没填 API Key：去「思考方式」里填一下 DeepSeek 的 Key")
+            return
+        }
+        val model = settings.model
+        val depth = settings.depth
+        Thread {
+            val started = System.nanoTime()
+            try {
+                val reply = post(key, model, depth, question)
+                val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
+                history.add(question to reply.content)
+                main.post { onSuccess(reply.copy(elapsedSeconds = elapsed)) }
+            } catch (e: Exception) {
+                val message = when (e) {
+                    is ApiException -> e.message ?: "请求失败"
+                    is java.net.SocketTimeoutException -> "请求超时，检查网络后重试"
+                    is java.net.UnknownHostException -> "连不上 api.deepseek.com，检查网络"
+                    else -> "请求失败：${e.message ?: e.javaClass.simpleName}"
+                }
+                main.post { onError(message) }
+            }
+        }.start()
+    }
+
+    /** 测试连接：发一个最小的请求，验证 Key 和模型可用。 */
+    /** 查询账户余额（GET /user/balance）。 */
+    fun fetchBalance(onResult: (BalanceInfo?, String?) -> Unit) {
+        val key = settings.apiKey
+        if (key.isBlank()) {
+            onResult(null, "还没填 API Key")
+            return
+        }
+        Thread {
+            try {
+                val connection = (URL(BALANCE_ENDPOINT).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    setRequestProperty("Authorization", "Bearer $key")
+                }
+                try {
+                    val code = connection.responseCode
+                    val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                    val text = stream?.let {
+                        BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText()
+                    } ?: ""
+                    if (code !in 200..299) throw ApiException(httpErrorMessage(code, text))
+                    val json = JSONObject(text)
+                    val available = json.optBoolean("is_available", false)
+                    val infos = json.optJSONArray("balance_infos")
+                    val first = if (infos != null && infos.length() > 0) infos.optJSONObject(0) else null
+                    val info = BalanceInfo(
+                        available = available,
+                        total = first?.optString("total_balance", "0") ?: "0",
+                        currency = first?.optString("currency", "CNY") ?: "CNY",
+                        granted = first?.optString("granted_balance", "0") ?: "0",
+                    )
+                    main.post { onResult(info, null) }
+                } finally {
+                    connection.disconnect()
+                }
+            } catch (e: Exception) {
+                val message = when (e) {
+                    is ApiException -> e.message ?: "查询失败"
+                    is java.net.SocketTimeoutException -> "查询超时，检查网络"
+                    is java.net.UnknownHostException -> "连不上 api.deepseek.com，检查网络"
+                    else -> "查询失败：${e.message ?: e.javaClass.simpleName}"
+                }
+                main.post { onResult(null, message) }
+            }
+        }.start()
+    }
+
+    fun testConnection(onResult: (Boolean, String) -> Unit) {
+        val key = settings.apiKey
+        if (key.isBlank()) {
+            onResult(false, "还没填 API Key")
+            return
+        }
+        Thread {
+            try {
+                post(key, settings.model, ThinkingDepth.NONE, "你好", maxTokens = 8)
+                main.post { onResult(true, "连接成功：${settings.model} 可用") }
+            } catch (e: Exception) {
+                val message = when (e) {
+                    is ApiException -> e.message ?: "连接失败"
+                    else -> "连接失败：${e.message ?: e.javaClass.simpleName}"
+                }
+                main.post { onResult(false, message) }
+            }
+        }.start()
+    }
+
+    // ------------------------------------------------------------ 发请求
+
+    private fun post(
+        key: String,
+        model: String,
+        depth: String,
+        question: String,
+        maxTokens: Int? = null,
+    ): DeepSeekReply {
+        val messages = JSONArray()
+        // 带上最近几轮上下文（最多 6 轮）
+        for ((q, a) in history.takeLast(6)) {
+            messages.put(JSONObject().put("role", "user").put("content", q))
+            messages.put(JSONObject().put("role", "assistant").put("content", a))
+        }
+        messages.put(JSONObject().put("role", "user").put("content", question))
+
+        val body = JSONObject()
+            .put("model", model)
+            .put("messages", messages)
+            .put("stream", false)
+        ThinkingDepth.toReasoningEffort(depth)?.let {
+            if (DeepSeekModel.supportsReasoning(model)) {
+                body.put("reasoning_effort", it)
+            }
+        }
+        if (maxTokens != null) body.put("max_tokens", maxTokens)
+
+        val connection = (URL(ENDPOINT).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 180_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Authorization", "Bearer $key")
+        }
+
+        try {
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val text = stream?.let {
+                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText()
+            } ?: ""
+            if (code !in 200..299) {
+                throw ApiException(httpErrorMessage(code, text))
+            }
+            val json = JSONObject(text)
+            val choice = json.optJSONArray("choices")?.optJSONObject(0)
+                ?: throw ApiException("返回格式不对，没有 choices")
+            val message = choice.optJSONObject("message")
+                ?: throw ApiException("返回格式不对，没有 message")
+            val content = message.optString("content", "").trim()
+            if (content.isEmpty()) throw ApiException("返回了空内容")
+            val reasoning = message.optString("reasoning_content", "").trim().ifEmpty { null }
+            return DeepSeekReply(content, reasoning, 0.0)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun httpErrorMessage(code: Int, body: String): String {
+        val detail = try {
+            JSONObject(body).optJSONObject("error")?.optString("message") ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+        val prefix = when (code) {
+            401 -> "API Key 不对或已失效"
+            402 -> "DeepSeek 余额不足"
+            429 -> "请求太频繁，稍后再试"
+            500, 502, 503 -> "DeepSeek 服务暂时不可用"
+            else -> "请求失败（HTTP $code）"
+        }
+        return if (detail.isNotBlank()) "$prefix：$detail" else prefix
+    }
+
+    class ApiException(message: String) : Exception(message)
+
+    companion object {
+        private const val ENDPOINT = "https://api.deepseek.com/chat/completions"
+        private const val BALANCE_ENDPOINT = "https://api.deepseek.com/user/balance"
+    }
+}

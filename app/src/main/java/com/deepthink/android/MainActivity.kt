@@ -119,6 +119,20 @@ class MainActivity : Activity() {
 
     private var page = PAGE_CHAT
 
+    /** 顶栏上的思考方式入口（点开面板）。 */
+    private lateinit var modeChip: TextView
+
+    /** DeepSeek 客户端与设置 */
+    private lateinit var settings: AppSettings
+    private lateinit var deepSeek: DeepSeekClient
+
+    /** DeepSeek 模式下正在等待回复 */
+    private var waitingReply = false
+
+    /** 「思考方式」面板里的余额卡片 */
+    private lateinit var balanceAmount: TextView
+    private lateinit var balanceDetail: TextView
+
     /** 计时器上次显示的文本，数字没变就不重设，避免无谓的界面刷新。 */
     private var lastTimerText = ""
 
@@ -138,6 +152,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        settings = AppSettings(this)
+        deepSeek = DeepSeekClient(settings)
         session = Session(File(filesDir, "session.json"))
         session.onHoldPromptChanged = { refreshSessionCopy() }
         session.load()
@@ -149,6 +165,7 @@ class MainActivity : Activity() {
         answerInput.setText(savedInstanceState?.getString(STATE_DRAFT) ?: "")
         refreshAll()
         updateNav()
+        applyModeToUi()
         maybeShowDisclaimer()
     }
 
@@ -248,11 +265,15 @@ class MainActivity : Activity() {
         logo.setImageResource(R.mipmap.ic_launcher)
         bar.addView(logo, LinearLayout.LayoutParams(dp(this, 30f), dp(this, 30f)))
 
-        val title = text("自己思考", 17f, C_TEXT, bold = true)
+        val title = text("deepthink", 17f, C_TEXT, bold = true)
         title.setPadding(dp(this, 10f), 0, 0, 0)
         bar.addView(title)
 
         val sub = text(" · deepthink", 12f, C_TEXT_FAINT)
+        sub.isClickable = true
+        sub.setPadding(dp(this, 4f), dp(this, 4f), dp(this, 4f), dp(this, 4f))
+        sub.setOnClickListener { showModePicker() }
+        modeChip = sub
         bar.addView(sub)
 
         val spacer = View(this)
@@ -736,7 +757,7 @@ class MainActivity : Activity() {
                     bodyView.setPadding(dp(this, 2f), dp(this, 4f), dp(this, 8f), dp(this, 4f))
                     transcript.addView(bodyView)
 
-                    val stamp = text("自己思考 · ${clockOfIso(message.ts)}", 12f, C_TEXT_FAINT)
+                    val stamp = text("deepthink · ${clockOfIso(message.ts)}", 12f, C_TEXT_FAINT)
                     val stampLp = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                     )
@@ -950,6 +971,14 @@ class MainActivity : Activity() {
 
     private fun submitQuestion() {
         val text = questionInput.text.toString().trim()
+        if (text.isEmpty()) {
+            setStatus("先写下一个问题再发送", C_WARN)
+            return
+        }
+        if (settings.mode == ThinkingMode.DEEPSEEK) {
+            submitToDeepSeek(text)
+            return
+        }
         try {
             session.submitQuestion(text)
         } catch (e: Exception) {
@@ -963,6 +992,53 @@ class MainActivity : Activity() {
         refreshSessionCopy()
         refreshStatus()
         setStatus("问题已记下 —— 但回答得你自己写。去「任务」作答吧。", C_OK)
+    }
+
+    /** DeepSeek 模式：把问题发给 API，收到后以「已深度思考X秒：」回复写回会话。 */
+    private fun submitToDeepSeek(question: String) {
+        if (waitingReply) {
+            setStatus("上一条还在等 DeepSeek 回复", C_WARN)
+            return
+        }
+        if (!settings.deepseekReady) {
+            setStatus("还没填 API Key，去「思考方式」里填一下", C_WARN)
+            showModePicker()
+            return
+        }
+        waitingReply = true
+        questionInput.setText("")
+        cancelInlineQuestion(clear = false)
+        try {
+            session.submitQuestion(question)
+        } catch (e: Exception) {
+            waitingReply = false
+            setStatus(e.message ?: "提问失败", C_WARN)
+            return
+        }
+        renderTranscript()
+        refreshSessionCopy()
+        refreshStatus()
+        setStatus("正在等 DeepSeek 回复……", C_TEXT_DIM)
+        deepSeek.ask(
+            question,
+            onSuccess = { reply ->
+                waitingReply = false
+                // DeepSeek 的回答直接进会话（不走 submit_answer，避免和任务规则混淆）
+                session.addAiReply(reply.content, reply.elapsedSeconds)
+                renderTranscript()
+                refreshSessionCopy()
+                refreshTaskCard()
+                refreshStatus()
+                setStatus("DeepSeek 已回复（用时 ${formatSeconds(reply.elapsedSeconds)} 秒）", C_OK)
+            },
+            onError = { message ->
+                waitingReply = false
+                session.addPlainReply("⚠️ $message")
+                renderTranscript()
+                refreshStatus()
+                setStatus(message, C_WARN)
+            },
+        )
     }
 
     private fun cancelInlineQuestion(clear: Boolean = true) {
@@ -1217,6 +1293,278 @@ class MainActivity : Activity() {
         }
     }
 
+    // ------------------------------------------------------------ 思考方式面板
+
+    /** 打开「选择思考方式」面板（样式对齐 dsh go 的模型选择）。 */
+    private fun showModePicker() {
+        val density = resources.displayMetrics.density
+        val dpF = { v: Int -> (v * density).toInt() }
+
+        val content = LinearLayout(this)
+        content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dpF(20), dpF(8), dpF(20), dpF(8))
+
+        val title = text("选择思考方式", 18f, C_TEXT, bold = true)
+        content.addView(title)
+
+        // 分段切换：deepthink / DeepSeek
+        val segmented = LinearLayout(this)
+        segmented.orientation = LinearLayout.HORIZONTAL
+        segmented.background = rounded(C_BG_INPUT, 12f, C_BORDER)
+        segmented.setPadding(dpF(4), dpF(4), dpF(4), dpF(4))
+        val segParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        segParams.topMargin = dpF(14)
+        content.addView(segmented, segParams)
+
+        val segSelf = TextView(this)
+        val segDeepSeek = TextView(this)
+        for (seg in listOf(segSelf, segDeepSeek)) {
+            seg.gravity = Gravity.CENTER
+            seg.textSize = 14f
+            seg.typeface = Typeface.DEFAULT_BOLD
+            seg.setPadding(0, dpF(9), 0, dpF(9))
+            seg.isClickable = true
+        }
+        segSelf.text = "deepthink"
+        segDeepSeek.text = "DeepSeek"
+        segmented.addView(segSelf, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        segmented.addView(segDeepSeek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        // DeepSeek 的详细设置（选中时才展开）
+        val deepSeekBox = LinearLayout(this)
+        deepSeekBox.orientation = LinearLayout.VERTICAL
+        val boxParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        boxParams.topMargin = dpF(12)
+        content.addView(deepSeekBox, boxParams)
+
+        var selectedModel = settings.model
+
+        // 模型卡片
+        deepSeekBox.addView(text("模型", 13f, C_TEXT_DIM))
+        val modelRow = LinearLayout(this)
+        modelRow.orientation = LinearLayout.HORIZONTAL
+        deepSeekBox.addView(modelRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+
+        fun makeModelCard(model: String): LinearLayout {
+            val card = LinearLayout(this)
+            card.orientation = LinearLayout.VERTICAL
+            card.setPadding(dpF(14), dpF(12), dpF(14), dpF(12))
+            card.isClickable = true
+            val name = text(DeepSeekModel.label(model), 14f, C_TEXT, bold = true)
+            card.addView(name)
+            val hint = text(
+                if (model == DeepSeekModel.REASONER) "带推理过程，慢一点但更细" else "速度快，适合大多数提问",
+                12f, C_TEXT_FAINT
+            )
+            card.addView(hint)
+            card.tag = model
+            return card
+        }
+        val cardChat = makeModelCard(DeepSeekModel.CHAT)
+        val cardReasoner = makeModelCard(DeepSeekModel.REASONER)
+        modelRow.addView(cardChat, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        modelRow.addView(cardReasoner, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dpF(8) })
+
+        // 思考深度
+        val depthTitle = text("思考深度", 13f, C_TEXT_DIM)
+        deepSeekBox.addView(depthTitle, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(14) })
+        val depthRow = LinearLayout(this)
+        depthRow.orientation = LinearLayout.HORIZONTAL
+        depthRow.background = rounded(C_BG_ELEVATED, 10f, C_BORDER)
+        depthRow.setPadding(dpF(4), dpF(4), dpF(4), dpF(4))
+        deepSeekBox.addView(depthRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+        val depthViews = mutableListOf<TextView>()
+        for (depth in listOf(ThinkingDepth.NONE, ThinkingDepth.LOW, ThinkingDepth.HIGH, ThinkingDepth.MAX)) {
+            val v = TextView(this)
+            v.text = ThinkingDepth.label(depth)
+            v.textSize = 13f
+            v.gravity = Gravity.CENTER
+            v.setPadding(0, dpF(8), 0, dpF(8))
+            v.isClickable = true
+            v.tag = depth
+            depthRow.addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            depthViews.add(v)
+        }
+
+        // API Key
+        val keyTitle = text("DeepSeek API Key", 13f, C_TEXT_DIM)
+        deepSeekBox.addView(keyTitle, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(14) })
+        val keyInput = EditText(this)
+        keyInput.hint = "sk-..."
+        keyInput.setText(settings.apiKey)
+        keyInput.setSingleLine(true)
+        keyInput.setTextColor(C_TEXT)
+        keyInput.setHintTextColor(C_TEXT_FAINT)
+        keyInput.textSize = 14f
+        keyInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        keyInput.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
+        deepSeekBox.addView(keyInput, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+
+        val testRow = LinearLayout(this)
+        testRow.orientation = LinearLayout.HORIZONTAL
+        testRow.gravity = Gravity.CENTER_VERTICAL
+        deepSeekBox.addView(testRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(8) })
+        val testButton = actionButton("测试连接", primary = false, compact = true) {}
+        testButton.setOnClickListener {
+            settings.apiKey = keyInput.text.toString()
+            settings.model = selectedModel
+            testButton.text = "测试中……"
+            testButton.isEnabled = false
+            deepSeek.testConnection { ok, message ->
+                testButton.text = "测试连接"
+                testButton.isEnabled = true
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+        }
+        testRow.addView(testButton)
+
+        // 余额卡片（照 dsh go 的 ¥27.49 那个样子）
+        val balanceCard = LinearLayout(this)
+        balanceCard.orientation = LinearLayout.VERTICAL
+        balanceCard.background = rounded(C_BG_CARD, 12f, C_BORDER)
+        balanceCard.setPadding(dpF(14), dpF(12), dpF(14), dpF(12))
+        deepSeekBox.addView(balanceCard, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(12) })
+
+        val balanceHead = LinearLayout(this)
+        balanceHead.orientation = LinearLayout.HORIZONTAL
+        balanceHead.gravity = Gravity.CENTER_VERTICAL
+        balanceCard.addView(balanceHead)
+        balanceHead.addView(text("账户余额", 13f, C_TEXT_DIM), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val refreshBalance = actionButton("刷新", primary = false, compact = true) { loadBalance() }
+        balanceHead.addView(refreshBalance)
+
+        balanceAmount = text("—", 22f, C_TEXT, bold = true)
+        balanceCard.addView(balanceAmount, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+        balanceDetail = text("点「刷新」查询", 12f, C_TEXT_FAINT)
+        balanceCard.addView(balanceDetail)
+
+        fun paintModelCards() {
+            for ((card, model) in listOf(cardChat to DeepSeekModel.CHAT, cardReasoner to DeepSeekModel.REASONER)) {
+                val on = model == selectedModel
+                card.background = if (on) rounded(C_ACCENT_DEEP, 12f, C_ACCENT)
+                else rounded(C_BG_CARD, 12f, C_BORDER)
+            }
+            // 只有 reasoner 能调思考深度
+            val canDepth = DeepSeekModel.supportsReasoning(selectedModel)
+            depthRow.alpha = if (canDepth) 1f else 0.4f
+            depthViews.forEach { it.isEnabled = canDepth }
+        }
+
+        fun paintDepth() {
+            for (v in depthViews) {
+                val on = (v.tag as String) == settings.depth
+                v.setTextColor(if (on) Color.WHITE else C_TEXT_DIM)
+                v.background = if (on) rounded(C_ACCENT, 9f, null) else null
+            }
+        }
+
+        cardChat.setOnClickListener { selectedModel = DeepSeekModel.CHAT; paintModelCards() }
+        cardReasoner.setOnClickListener { selectedModel = DeepSeekModel.REASONER; paintModelCards() }
+        for (v in depthViews) {
+            v.setOnClickListener {
+                if (DeepSeekModel.supportsReasoning(selectedModel)) {
+                    settings.depth = v.tag as String
+                    paintDepth()
+                }
+            }
+        }
+
+        fun applyMode(mode: String) {
+            val self = mode != ThinkingMode.DEEPSEEK
+            segSelf.setTextColor(if (self) C_TEXT else C_TEXT_DIM)
+            segSelf.background = if (self) rounded(C_BG_ELEVATED, 9f, null) else null
+            segDeepSeek.setTextColor(if (!self) C_TEXT else C_TEXT_DIM)
+            segDeepSeek.background = if (!self) rounded(C_BG_ELEVATED, 9f, null) else null
+            deepSeekBox.visibility = if (self) View.GONE else View.VISIBLE
+        }
+
+        segSelf.setOnClickListener { applyMode(ThinkingMode.SELF) }
+        segDeepSeek.setOnClickListener { applyMode(ThinkingMode.DEEPSEEK) }
+
+        applyMode(settings.mode)
+        paintModelCards()
+        paintDepth()
+        if (settings.deepseekReady) loadBalance()
+
+        AlertDialog.Builder(this)
+            .setView(content)
+            .setPositiveButton("保存") { _, _ ->
+                val chosen = if (deepSeekBox.visibility == View.VISIBLE) {
+                    ThinkingMode.DEEPSEEK
+                } else {
+                    ThinkingMode.SELF
+                }
+                settings.apiKey = keyInput.text.toString()
+                settings.model = selectedModel
+                settings.mode = chosen
+                applyModeToUi()
+                setStatus(
+                    if (chosen == ThinkingMode.DEEPSEEK) "思考方式：DeepSeek" else "思考方式：deepthink",
+                    C_OK
+                )
+            }
+            .setNegativeButton("取消", null)
+            .create()
+            .also { dlg ->
+                dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                dlg.show()
+            }
+    }
+
+    /** 查询并显示 DeepSeek 账户余额。 */
+    private fun loadBalance() {
+        if (!::balanceAmount.isInitialized) return
+        balanceAmount.text = "查询中…"
+        balanceAmount.setTextColor(C_TEXT_DIM)
+        balanceDetail.text = "正在读取账户余额"
+        deepSeek.fetchBalance { info, error ->
+            if (info == null) {
+                balanceAmount.text = "查询失败"
+                balanceAmount.setTextColor(C_WARN)
+                balanceDetail.text = error ?: "未知错误"
+                balanceDetail.setTextColor(C_WARN)
+            } else {
+                val symbol = if (info.currency == "CNY") "¥" else "${info.currency} "
+                balanceAmount.text = "$symbol${info.total}"
+                balanceAmount.setTextColor(if (info.available) C_OK else C_WARN)
+                balanceDetail.text =
+                    "账户" + (if (info.available) "可用" else "不可用（余额不足或已停用）") +
+                            " · 赠送余额 $symbol${info.granted}"
+                balanceDetail.setTextColor(C_TEXT_FAINT)
+            }
+        }
+    }
+
+    /** 把当前思考方式反映到顶栏和界面状态。 */
+    private fun applyModeToUi() {
+        if (::modeChip.isInitialized) {
+            modeChip.text = if (settings.mode == ThinkingMode.DEEPSEEK) " · DeepSeek" else " · deepthink"
+            modeChip.setTextColor(if (settings.mode == ThinkingMode.DEEPSEEK) C_ACCENT else C_TEXT_FAINT)
+        }
+        refreshSessionCopy()
+        updateNav()
+    }
+
     companion object {
         private const val KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted_v1"
 
@@ -1228,9 +1576,12 @@ class MainActivity : Activity() {
             "快捷键：作答框里 Esc 放弃计时（接外接键盘时可用）"
 
         private const val DISCLAIMER_TEXT =
-            "1. 本应用不含任何人工智能、大模型或联网服务，也不调用任何 API。\n" +
-            "2. 所有「AI 回复」都是你自己写下、并用思考秒数包装的答案；" +
-            "思考时长仅在你主动点「开始作答」后才开始计时。\n" +
+            "1. 本应用默认的 deepthink 模式不含任何人工智能、大模型或联网服务；" +
+            "只有你在「思考方式」里主动切到 DeepSeek 并填入自己的 API Key 后，" +
+            "才会联网调用 api.deepseek.com。\n" +
+            "2. deepthink 模式下所有「AI 回复」都是你自己写下、并用思考秒数包装的答案；" +
+            "思考时长仅在你主动点「开始作答」后才开始计时。" +
+            "DeepSeek 模式下秒数表示这次请求等待 AI 回复的用时，不代表真实思考过程。\n" +
             "3. 它只负责逼你自己想清楚，不保证答案正确。" +
             "涉及医疗、法律、投资、安全等严肃事项时，请勿把这里的「思考」当作专业意见，" +
             "并自行核实或咨询专业人士。\n" +

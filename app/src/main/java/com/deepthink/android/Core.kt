@@ -20,10 +20,10 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-const val APP_NAME = "自己思考"
+const val APP_NAME = "deepthink"
 const val APP_SUBTITLE = "deepthink"
 const val APP_TITLE = "$APP_NAME · $APP_SUBTITLE"
-const val VERSION = "1.1.0"
+const val VERSION = "1.2.0"
 
 /** 消息角色 */
 const val ROLE_USER = "user"     // 用户提出的问题
@@ -266,6 +266,29 @@ class Session(
         messages.add(reply)
         save()
         return task to reply
+    }
+
+    // ------------------------------------------------------------ DeepSeek 模式的回复
+
+    /**
+     * DeepSeek 模式的回答：不经过任务规则（那是 deepthink 模式的「必须自己作答」），
+     * 直接用同样的「已深度思考X秒：」格式写回会话。
+     */
+    fun addAiReply(content: String, elapsedSeconds: Double) {
+        messages.add(
+            Message(
+                role = ROLE_REPLY,
+                text = buildReply(elapsedSeconds, content),
+                seconds = elapsedSeconds,
+            )
+        )
+        save()
+    }
+
+    /** DeepSeek 出错时的提示，作为系统消息留在会话里。 */
+    fun addPlainReply(text: String) {
+        messages.add(Message(role = ROLE_SYSTEM, text = text))
+        save()
     }
 
     // ------------------------------------------------------------ 命令：其他
