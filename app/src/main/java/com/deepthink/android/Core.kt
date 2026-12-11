@@ -23,7 +23,7 @@ import java.util.UUID
 const val APP_NAME = "deepthink"
 const val APP_SUBTITLE = "deepthink"
 const val APP_TITLE = "$APP_NAME · $APP_SUBTITLE"
-const val VERSION = "1.3.0"
+const val VERSION = "1.3.1"
 
 /** 消息角色 */
 const val ROLE_USER = "user"     // 用户提出的问题
@@ -268,7 +268,32 @@ class Session(
         return task to reply
     }
 
-    // ------------------------------------------------------------ DeepSeek 模式的回复
+    // ------------------------------------------------------------ AI 模式（DeepSeek / 公益版）
+
+    /**
+     * AI 模式下提问：只把问题记进会话，**不生成待完成的任务**，也不插入
+     * 「我还不能回答你」提示 —— 这个提示是 deepthink 模式的规则，AI 模式直接回答。
+     */
+    /**
+     * 修复历史数据：旧版本在 AI 模式下也会生成任务，切到 AI 模式时可以清掉这些残留的待完成任务。
+     * 返回清理数量。
+     */
+    fun dropPendingTasks(): Int {
+        val before = tasks.size
+        tasks.removeAll { it.isPending }
+        if (tasks.size != before) {
+            cancelTimer()
+            save()
+        }
+        return before - tasks.size
+    }
+
+    fun submitAiQuestion(text: String) {
+        val question = text.trim()
+        if (question.isEmpty()) throw IllegalArgumentException("问题不能为空")
+        messages.add(Message(role = ROLE_USER, text = question))
+        save()
+    }
 
     /**
      * DeepSeek 模式的回答：不经过任务规则（那是 deepthink 模式的「必须自己作答」），

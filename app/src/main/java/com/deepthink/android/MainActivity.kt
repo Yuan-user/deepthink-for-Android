@@ -129,6 +129,15 @@ class MainActivity : Activity() {
     /** DeepSeek 模式下正在等待回复 */
     private var waitingReply = false
 
+    /** 正在逐字显示的回复（打字机动画）：消息对象 + 已显示的字符数 */
+    private var typingMessage: Message? = null
+    private var typingShown = 0
+    private var typingRunnable: Runnable? = null
+
+    /** 打字机节奏：每个 tick 增加的字符数（中文 1~2 字比较自然） */
+    private val typingStep = 2
+    private val typingIntervalMs = 28L
+
     /** 「思考方式」面板里的余额卡片 */
     private lateinit var balanceAmount: TextView
     private lateinit var balanceDetail: TextView
@@ -657,6 +666,7 @@ class MainActivity : Activity() {
         updateNav()
         refreshAll()
         if (page == PAGE_CHAT) scrollTranscriptToBottom()
+        if (page == PAGE_TASK) stopTypewriter()
     }
 
     private fun updateNav() {
@@ -767,11 +777,18 @@ class MainActivity : Activity() {
                     headerLp.topMargin = dp(this, 14f)
                     transcript.addView(header, headerLp)
 
-                    val body = message.text.substringAfter('\n', "")
+                    val fullBody = message.text.substringAfter('\n', "")
+                    val typingThis = typingMessage === message
+                    val body = if (typingThis) fullBody.take(typingShown) else fullBody
                     val bodyView = text(body, 15f, C_REPLY_BODY)
                     bodyView.setLineSpacing(dp(this, 3f).toFloat(), 1f)
                     bodyView.setPadding(dp(this, 2f), dp(this, 4f), dp(this, 8f), dp(this, 4f))
                     transcript.addView(bodyView)
+                    if (typingThis) {
+                        // 光标：还在打字时在末尾闪一个「▍」
+                        bodyView.append("▍")
+                        typingBodyView = bodyView
+                    }
 
                     val stamp = text("deepthink · ${clockOfIso(message.ts)}", 12f, C_TEXT_FAINT)
                     val stampLp = LinearLayout.LayoutParams(
@@ -880,6 +897,53 @@ class MainActivity : Activity() {
 
     private fun refreshSendAnswerState() {
         // 发送按钮在计时期间始终可点，空答案由 sendAnswer() 拦下并提示
+    }
+
+    // ------------------------------------------------------------ 打字机动画
+
+    private var typingBodyView: TextView? = null
+
+    /** 收到 AI 回复后，逐字把正文显示出来（和 dsh go 一样一句一句出）。 */
+    private fun startTypewriter(message: Message) {
+        stopTypewriter()
+        typingMessage = message
+        typingShown = 0
+        renderTranscript()
+        val fullLength = message.text.substringAfter('\n', "").length
+        val runnable = object : Runnable {
+            override fun run() {
+                if (typingMessage !== message) return
+                typingShown = (typingShown + typingStep).coerceAtMost(fullLength)
+                val view = typingBodyView
+                if (view != null) {
+                    val full = message.text.substringAfter('\n', "")
+                    view.text = full.take(typingShown) + if (typingShown < fullLength) "▍" else ""
+                }
+                if (typingShown < fullLength) {
+                    handler.postDelayed(this, typingIntervalMs)
+                } else {
+                    endTypewriter()
+                }
+            }
+        }
+        typingRunnable = runnable
+        handler.postDelayed(runnable, typingIntervalMs)
+    }
+
+    /** 打字结束：恢复完整渲染（去掉光标）。 */
+    private fun endTypewriter() {
+        typingRunnable?.let { handler.removeCallbacks(it) }
+        typingRunnable = null
+        typingBodyView = null
+        if (typingMessage != null) {
+            typingMessage = null
+            renderTranscript()
+        }
+    }
+
+    /** 打断打字（切换页面、发新消息等）：直接显示完整内容。 */
+    private fun stopTypewriter() {
+        if (typingMessage != null) endTypewriter()
     }
 
     // ------------------------------------------------------------ 状态条与按钮
@@ -1025,7 +1089,7 @@ class MainActivity : Activity() {
     /** 公益版：不联网，用预设话术回复，回复里标注「公益版」。 */
     private fun submitToPublic(question: String) {
         try {
-            session.submitQuestion(question)
+            session.submitAiQuestion(question)
         } catch (e: Exception) {
             setStatus(e.message ?: "提问失败", C_WARN)
             return
@@ -1038,11 +1102,11 @@ class MainActivity : Activity() {
         // 模拟一点「思考时间」，并明确标注这是公益版
         val seconds = 1.2 + (question.length % 7) * 0.3
         session.addAiReply("（deepseek 公益版）" + PublicMode.nextLine(), seconds)
-        renderTranscript()
         refreshSessionCopy()
         refreshTaskCard()
         refreshStatus()
         setStatus("公益版回复：算力有限，凑合看吧", C_OK)
+        session.messages.lastOrNull()?.let { startTypewriter(it) }
     }
 
     /** DeepSeek 模式：把问题发给 API，收到后以「已深度思考X秒：」回复写回会话。 */
@@ -1060,7 +1124,7 @@ class MainActivity : Activity() {
         questionInput.setText("")
         cancelInlineQuestion(clear = false)
         try {
-            session.submitQuestion(question)
+            session.submitAiQuestion(question)
         } catch (e: Exception) {
             waitingReply = false
             setStatus(e.message ?: "提问失败", C_WARN)
@@ -1076,11 +1140,11 @@ class MainActivity : Activity() {
                 waitingReply = false
                 // DeepSeek 的回答直接进会话（不走 submit_answer，避免和任务规则混淆）
                 session.addAiReply(reply.content, reply.elapsedSeconds)
-                renderTranscript()
                 refreshSessionCopy()
                 refreshTaskCard()
                 refreshStatus()
                 setStatus("DeepSeek 已回复（用时 ${formatSeconds(reply.elapsedSeconds)} 秒）", C_OK)
+                session.messages.lastOrNull()?.let { startTypewriter(it) }
             },
             onError = { message ->
                 waitingReply = false
@@ -1601,6 +1665,11 @@ class MainActivity : Activity() {
             .setView(content)
             .setPositiveButton("保存") { _, _ ->
                 val chosen = pendingMode
+                // AI 模式下不保留「必须自己作答」的任务；顺手清掉旧版本遗留的残留任务
+                if (chosen != ThinkingMode.SELF) {
+                    session.dropPendingTasks()
+                    renderTranscript()
+                }
                 settings.apiKey = keyInput.text.toString()
                 settings.model = selectedModel
                 settings.mode = chosen
