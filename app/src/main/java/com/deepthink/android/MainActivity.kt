@@ -119,11 +119,18 @@ class MainActivity : Activity() {
 
     private var page = PAGE_CHAT
 
+    /** 计时器上次显示的文本，数字没变就不重设，避免无谓的界面刷新。 */
+    private var lastTimerText = ""
+
+    /**
+     * 计时刷新：显示一位小数，每 100ms 检查一次，只有数字真的变了才更新文本。
+     * 50ms 一轮能保证 0.1 秒的跳变不会漏掉，同时不做多余的界面操作。
+     */
     private val ticker = object : Runnable {
         override fun run() {
             if (!session.isTiming) return
             refreshTimerViews()
-            handler.postDelayed(this, 200)
+            handler.postDelayed(this, 50)
         }
     }
 
@@ -827,7 +834,11 @@ class MainActivity : Activity() {
     }
 
     private fun refreshTimerViews() {
-        timerLabel.text = String.format(Locale.US, "%.1f 秒", session.elapsedSeconds())
+        val text = String.format(Locale.US, "%.1f 秒", session.elapsedSeconds())
+        if (text != lastTimerText) {
+            lastTimerText = text
+            timerLabel.text = text
+        }
     }
 
     private fun refreshSendAnswerState() {
@@ -990,6 +1001,7 @@ class MainActivity : Activity() {
 
     private fun startTicker() {
         handler.removeCallbacks(ticker)
+        lastTimerText = ""
         handler.post(ticker)
     }
 
