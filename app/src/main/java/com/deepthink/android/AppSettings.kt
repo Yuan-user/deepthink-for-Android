@@ -92,9 +92,15 @@ class AppSettings(context: Context) {
         set(value) = prefs.edit().putString(KEY_MODEL, value).apply()
 
     /** 思考深度 */
+    /** 思考深度；默认「高」——V4 关掉思考后回答质量下降明显。 */
     var depth: String
-        get() = prefs.getString(KEY_DEPTH, ThinkingDepth.NONE) ?: ThinkingDepth.NONE
+        get() = prefs.getString(KEY_DEPTH, ThinkingDepth.HIGH) ?: ThinkingDepth.HIGH
         set(value) = prefs.edit().putString(KEY_DEPTH, value).apply()
+
+    /** 是否允许 DeepSeek 联网搜索（服务端工具 deepseek_web_search）。 */
+    var webSearch: Boolean
+        get() = prefs.getBoolean(KEY_WEB_SEARCH, false)
+        set(value) = prefs.edit().putBoolean(KEY_WEB_SEARCH, value).apply()
 
     /** DeepSeek 是否可用（选了它且有 Key）。 */
     val deepseekReady: Boolean
@@ -105,5 +111,6 @@ class AppSettings(context: Context) {
         private const val KEY_API_KEY = "deepseek_api_key"
         private const val KEY_MODEL = "deepseek_model"
         private const val KEY_DEPTH = "thinking_depth"
+        private const val KEY_WEB_SEARCH = "web_search"
     }
 }

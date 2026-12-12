@@ -1600,6 +1600,7 @@ class MainActivity : Activity() {
             "导出记录（Markdown）",
             "清空会话",
             "关于",
+            "🎁 免费领 token",
         )
         AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("更多")
@@ -1607,7 +1608,8 @@ class MainActivity : Activity() {
                 when (which) {
                     0 -> exportTranscript()
                     1 -> confirmClear()
-                    else -> showAbout()
+                    2 -> showAbout()
+                    else -> showNewYearEgg()
                 }
             }
             .show()
@@ -1741,6 +1743,271 @@ class MainActivity : Activity() {
             .setPositiveButton("知道了", null)
             .setNeutralButton("免责声明") { _, _ -> showDisclaimer() }
             .show()
+    }
+
+    /**
+     * 新年小彩蛋：全屏展示年味背景图 + 一句祝福。
+     * 点任意位置关闭；配乐（如果已放入 res/raw）会同时播放，关掉即停。
+     */
+    private fun showNewYearEgg() {
+        val density = resources.displayMetrics.density
+        val dp = { v: Int -> (v * density).toInt() }
+
+        val root = FrameLayout(this)
+
+        // 背景图铺满
+        val bg = ImageView(this)
+        bg.setImageResource(R.drawable.egg_newyear)
+        bg.scaleType = ImageView.ScaleType.CENTER_CROP
+        root.addView(bg, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+
+        // 底部渐变遮罩
+        val shade = View(this)
+        shade.background = android.graphics.drawable.GradientDrawable(
+            android.graphics.drawable.GradientDrawable.Orientation.BOTTOM_TOP,
+            intArrayOf(0xE6000000.toInt(), 0x00000000)
+        )
+        root.addView(shade, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            (resources.displayMetrics.heightPixels * 0.62f).toInt(),
+            Gravity.BOTTOM
+        ))
+
+        // 内容：祝福 + 音乐控制
+        val content = LinearLayout(this)
+        content.orientation = LinearLayout.VERTICAL
+        content.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        content.setPadding(dp(24), 0, dp(24), dp(36))
+        // 让点击穿透到具体按钮上
+        content.isClickable = false
+        content.isFocusable = false
+
+        val title = TextView(this)
+        title.text = "🧧 新年快乐"
+        title.textSize = 26f
+        title.typeface = Typeface.DEFAULT_BOLD
+        title.setTextColor(Color.WHITE)
+        title.gravity = Gravity.CENTER
+        content.addView(title)
+
+        val message = TextView(this)
+        message.text = "不好意思，token 来的路上被我的鱼吃光了，\n不过来都来了，还是祝你新年快乐～"
+        message.textSize = 15f
+        message.setTextColor(0xFFF3E3C3.toInt())
+        message.gravity = Gravity.CENTER
+        message.setLineSpacing(dp(6).toFloat(), 1f)
+        val msgParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        msgParams.topMargin = dp(14)
+        content.addView(message, msgParams)
+
+        // 音乐控制区
+        val musicBox = LinearLayout(this)
+        musicBox.orientation = LinearLayout.VERTICAL
+        musicBox.isClickable = false
+        musicBox.isFocusable = false
+        // 控制区自己吃掉点击，避免点到背景直接把对话框关了
+        musicBox.setOnClickListener { }
+        musicBox.background = rounded(0x66000000, 14f, 0x33FFFFFF)
+        musicBox.setPadding(dp(16), dp(12), dp(16), dp(12))
+        val musicParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        musicParams.topMargin = dp(22)
+        content.addView(musicBox, musicParams)
+
+        // 上一首 / 歌名 / 下一首
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.isClickable = false
+        row.isFocusable = false
+        row.setOnClickListener { }
+        musicBox.addView(row)
+
+        val playPause = eggButton("⏸")
+        row.addView(playPause, LinearLayout.LayoutParams(dp(40), dp(40)))
+
+        val songLabel = TextView(this)
+        songLabel.text = "♪"
+        songLabel.textSize = 13f
+        songLabel.setTextColor(Color.WHITE)
+        songLabel.gravity = Gravity.CENTER
+        row.addView(songLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val mute = eggButton("🔊")
+        row.addView(mute, LinearLayout.LayoutParams(dp(40), dp(40)))
+
+        // 进度条
+        val seek = android.widget.SeekBar(this)
+        seek.max = 1000
+        val seekParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        seekParams.topMargin = dp(6)
+        musicBox.addView(seek, seekParams)
+
+        val timeRow = LinearLayout(this)
+        timeRow.orientation = LinearLayout.HORIZONTAL
+        musicBox.addView(timeRow)
+        val curTime = eggSmallText("0:00")
+        val totalTime = eggSmallText("0:00")
+        timeRow.addView(curTime, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        timeRow.addView(totalTime)
+
+        // 播放器
+        val player = android.media.MediaPlayer()
+        var dragging = false
+
+        val ticker = object : Runnable {
+            override fun run() {
+                try {
+                    if (player.isPlaying && !dragging) {
+                        val dur = player.duration.coerceAtLeast(1)
+                        val cur = player.currentPosition
+                        seek.progress = cur * 1000 / dur
+                        curTime.text = formatTime(cur / 1000)
+                        totalTime.text = formatTime(dur / 1000)
+                    }
+                } catch (e: Exception) {
+                    // 播放器尚未就绪时忽略
+                }
+                handler.postDelayed(this, 300)
+            }
+        }
+
+        fun startMusic() {
+            try {
+                // raw 复制成缓存文件再播放，避免打开的文件句柄失效
+                val f = java.io.File(cacheDir, "egg_music.m4a")
+                if (!f.exists() || f.length() == 0L) {
+                    resources.openRawResource(R.raw.egg_music).use { input ->
+                        f.outputStream().use { out -> input.copyTo(out) }
+                    }
+                }
+                player.reset()
+                player.setDataSource(f.absolutePath)
+                player.isLooping = true
+                player.prepare()
+                player.start()
+                songLabel.text = "♪ China-O · 徐梦圆"
+                totalTime.text = formatTime(player.duration / 1000)
+            } catch (e: Exception) {
+                songLabel.text = "♪ 音乐加载失败"
+            }
+        }
+
+        // 播放 / 暂停
+        playPause.setOnClickListener {
+            try {
+                if (player.isPlaying) {
+                    player.pause()
+                    playPause.text = "▶"
+                } else {
+                    player.start()
+                    playPause.text = "⏸"
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, "播放控制失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        // 静音切换
+        var muted = false
+        mute.setOnClickListener {
+            muted = !muted
+            try {
+                if (muted) {
+                    player.setVolume(0f, 0f)
+                    mute.text = "🔇"
+                } else {
+                    player.setVolume(1f, 1f)
+                    mute.text = "🔊"
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, "静音切换失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        // 拖动进度
+        seek.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    curTime.text = formatTime(player.duration * progress / 1000 / 1000)
+                }
+            }
+
+            override fun onStartTrackingTouch(bar: android.widget.SeekBar?) {
+                dragging = true
+            }
+
+            override fun onStopTrackingTouch(bar: android.widget.SeekBar?) {
+                dragging = false
+                try {
+                    val dur = player.duration.coerceAtLeast(1)
+                    player.seekTo(dur * bar!!.progress / 1000)
+                } catch (e: Exception) {
+                    // 忽略
+                }
+            }
+        })
+
+        startMusic()
+        handler.post(ticker)
+
+        root.addView(content, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen)
+        dialog.setContentView(root)
+        dialog.setCanceledOnTouchOutside(true)
+
+        dialog.setOnDismissListener {
+            handler.removeCallbacks(ticker)
+            try {
+                if (player.isPlaying) player.stop()
+                player.release()
+            } catch (e: Exception) {
+                // 忽略
+            }
+        }
+        // 点背景关掉（点控制区不关）
+        bg.isClickable = true
+        bg.setOnClickListener { dialog.dismiss() }
+        shade.isClickable = true
+        shade.setOnClickListener { dialog.dismiss() }
+
+        dialog.show()
+    }
+
+    /** 小彩蛋里的圆形按钮 */
+    private fun eggButton(label: String): TextView {
+        val v = TextView(this)
+        v.text = label
+        v.textSize = 16f
+        v.setTextColor(Color.WHITE)
+        v.gravity = Gravity.CENTER
+        v.background = rounded(0x33FFFFFF, 20f, 0x55FFFFFF)
+        v.isClickable = true
+        return v
+    }
+
+    private fun eggSmallText(t: String): TextView {
+        val v = TextView(this)
+        v.text = t
+        v.textSize = 11f
+        v.setTextColor(0xBBFFFFFF.toInt())
+        return v
+    }
+
+    private fun formatTime(seconds: Int): String {
+        val m = seconds / 60
+        val s = seconds % 60
+        return "%d:%02d".format(m, s)
     }
 
     /** 免责声明：说清楚它没有 AI、不会替你思考，也不是任何大模型的官方应用。 */
@@ -2117,6 +2384,32 @@ class MainActivity : Activity() {
         val cardPro = makeModelCard(DeepSeekModel.PRO)
         modelRow.addView(cardFlash, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         modelRow.addView(cardPro, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dpF(8) })
+
+        // 联网搜索开关
+        val webRow = LinearLayout(this)
+        webRow.orientation = LinearLayout.HORIZONTAL
+        webRow.gravity = Gravity.CENTER_VERTICAL
+        deepSeekBox.addView(webRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(14) })
+
+        val webLabel = LinearLayout(this)
+        webLabel.orientation = LinearLayout.VERTICAL
+        webRow.addView(webLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        webLabel.addView(text("允许联网搜索", 13.5f, C_TEXT, bold = true))
+        val webHint = text("让 DeepSeek 实时搜索网页（仅 V4.1 Flash 支持）", 11.5f, C_TEXT_FAINT)
+        webLabel.addView(webHint)
+
+        val webSwitch = android.widget.Switch(this)
+        webSwitch.isChecked = settings.webSearch
+        webSwitch.setOnCheckedChangeListener { _, checked ->
+            settings.webSearch = checked
+            // Pro 模型不支持搜索，切到 Pro 时提示一下
+            if (checked && selectedModel != DeepSeekModel.FLASH) {
+                Toast.makeText(this, "联网搜索仅 V4.1 Flash 支持，切到 Flash 才能用", Toast.LENGTH_LONG).show()
+            }
+        }
+        webRow.addView(webSwitch)
 
         // 思考深度
         val depthTitle = text("思考深度", 13f, C_TEXT_DIM)

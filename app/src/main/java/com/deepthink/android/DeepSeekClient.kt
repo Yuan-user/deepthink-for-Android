@@ -91,7 +91,7 @@ class DeepSeekClient(private val settings: AppSettings) {
         Thread {
             val started = System.nanoTime()
             try {
-                val reply = post(key, model, depth, question, historyPairs)
+                val reply = post(key, model, depth, question, historyPairs, null, settings.webSearch)
                 if (cancelled) return@Thread
                 val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
                 main.post {
@@ -188,6 +188,7 @@ class DeepSeekClient(private val settings: AppSettings) {
         question: String,
         historyPairs: List<Pair<String, String>> = emptyList(),
         maxTokens: Int? = null,
+        webSearch: Boolean = false,
     ): DeepSeekReply {
         val messages = JSONArray()
         // 上下文由调用方从会话记录里取出，保证 App 重启 / 切模式后仍然连续
@@ -208,6 +209,14 @@ class DeepSeekClient(private val settings: AppSettings) {
             ThinkingDepth.toReasoningEffort(depth)?.let { body.put("reasoning_effort", it) }
         }
         if (maxTokens != null) body.put("max_tokens", maxTokens)
+
+        // 联网搜索：DeepSeek 服务端的 deepseek_web_search 工具（仅 deepseek-flash 支持）
+        if (webSearch && model == DeepSeekModel.FLASH) {
+            body.put(
+                "tools",
+                JSONArray().put(JSONObject().put("type", "deepseek_web_search"))
+            )
+        }
 
         val connection = (URL(ENDPOINT).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
