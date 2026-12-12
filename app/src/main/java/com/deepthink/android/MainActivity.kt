@@ -267,15 +267,12 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 外观设置改完后重建界面，让所有颜色 / 字号立即生效。 */
+    /**
+     * 外观设置改完后重建 Activity，让背景 / 卡片 / 文字一起换。
+     * （之前只 setContentView 一个新 View 会导致背景层没刷新，只有文字变了。）
+     */
     private fun rebuildForAppearance() {
-        applyAppearance()
-        setContentView(android.view.View(this))
-        buildUi()
-        showPage(page)
-        refreshAll()
-        updateNav()
-        applyModeToUi()
+        recreate()
     }
 
     // ------------------------------------------------------------ 构建界面
@@ -293,6 +290,7 @@ class MainActivity : Activity() {
 
         // 页面区域
         val pages = FrameLayout(this)
+        pages.setBackgroundColor(C_BG_APP)
         pages.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
         )
@@ -300,6 +298,7 @@ class MainActivity : Activity() {
 
         chatPage = LinearLayout(this)
         chatPage.orientation = LinearLayout.VERTICAL
+        chatPage.setBackgroundColor(C_BG_APP)
         pages.addView(chatPage, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ))
@@ -307,6 +306,7 @@ class MainActivity : Activity() {
 
         taskPage = LinearLayout(this)
         taskPage.orientation = LinearLayout.VERTICAL
+        taskPage.setBackgroundColor(C_BG_APP)
         taskPage.visibility = View.GONE
         pages.addView(taskPage, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
