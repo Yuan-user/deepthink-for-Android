@@ -45,6 +45,26 @@ class DeepSeekClient(private val settings: AppSettings) {
 
     private val main = Handler(Looper.getMainLooper())
 
+    /** 当前正在进行的请求连接，用于「停止」时中断。 */
+    @Volatile
+    private var activeConnection: HttpURLConnection? = null
+
+    /** 当前请求是否已被用户取消（回调里据此丢弃结果）。 */
+    @Volatile
+    var cancelled: Boolean = false
+        private set
+
+    /** 中断正在进行的请求。 */
+    fun cancel() {
+        cancelled = true
+        try {
+            activeConnection?.disconnect()
+        } catch (e: Exception) {
+            // 已断开就忽略
+        }
+        activeConnection = null
+    }
+
     /** 上下文改由会话记录提供；这里保留一个无操作的清理入口，供删除 Key 时调用。 */
     fun clearHistory() {
         // 会话记录里的历史不会因为换 Key 而删除，这里无需额外处理
@@ -67,13 +87,18 @@ class DeepSeekClient(private val settings: AppSettings) {
         }
         val model = settings.model
         val depth = settings.depth
+        cancelled = false
         Thread {
             val started = System.nanoTime()
             try {
                 val reply = post(key, model, depth, question, historyPairs)
+                if (cancelled) return@Thread
                 val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
-                main.post { onSuccess(reply.copy(elapsedSeconds = elapsed)) }
+                main.post {
+                    if (!cancelled) onSuccess(reply.copy(elapsedSeconds = elapsed))
+                }
             } catch (e: Exception) {
+                if (cancelled || e is CancelledException) return@Thread
                 val message = when (e) {
                     is ApiException -> e.message ?: "请求失败"
                     is java.net.SocketTimeoutException -> "请求超时，检查网络后重试"
@@ -193,8 +218,10 @@ class DeepSeekClient(private val settings: AppSettings) {
             setRequestProperty("Authorization", "Bearer $key")
         }
 
+        activeConnection = connection
         try {
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            if (cancelled) throw CancelledException()
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.let {
@@ -214,8 +241,12 @@ class DeepSeekClient(private val settings: AppSettings) {
             return DeepSeekReply(content, reasoning, 0.0, parseUsage(json))
         } finally {
             connection.disconnect()
+            if (activeConnection === connection) activeConnection = null
         }
     }
+
+    /** 用户取消请求时抛出。 */
+    class CancelledException : Exception("已取消")
 
     /** 解析 usage；接口没返回或字段缺失时返回 null。 */
     private fun parseUsage(json: JSONObject): TokenUsage? {

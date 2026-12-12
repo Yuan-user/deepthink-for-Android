@@ -69,6 +69,13 @@ private val C_OK: Int get() = theme.ok
 private val C_WARN: Int get() = theme.warn
 private val C_REPLY_BODY: Int get() = theme.replyBody
 private val C_USER_LABEL: Int get() = theme.userLabel
+
+/** 等待回复时最多排队几条问题。 */
+private const val MAX_QUEUE = 3
+
+/** 排队中问题的蓝色高亮（DS 经典蓝）。 */
+private const val C_QUEUE_BLUE = 0xFF4D6BFE.toInt()
+private const val C_QUEUE_BG = 0x1A4D6BFE
 private val C_BANNER_BG: Int get() = theme.bannerBg
 private val C_BANNER_FG: Int get() = theme.bannerFg
 
@@ -143,6 +150,12 @@ class MainActivity : Activity() {
 
     /** DeepSeek 模式下正在等待回复 */
     private var waitingReply = false
+
+    /** 等待时排队的问题（最多 MAX_QUEUE 条） */
+    private val questionQueue = ArrayDeque<String>(MAX_QUEUE)
+
+    /** 正在等回复的那条问题，取消时用来标记 */
+    private var inFlightQuestion: String? = null
 
     /** 正在逐字显示的回复（打字机动画）：消息对象 + 已显示的字符数 */
     private var typingMessage: Message? = null
@@ -407,6 +420,15 @@ class MainActivity : Activity() {
         topBarNewQuestion = newQuestion
         bar.addView(newQuestion)
 
+        // 设置齿轮：外观 / 思考方式 / 提示语
+        val gear = actionButton("⚙", primary = false, compact = true) { showSettings() }
+        val gearParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        gearParams.marginStart = dp(this, 6f)
+        bar.addView(gear, gearParams)
+
+        // 更多：导出 / 清空 / 关于
         val menu = actionButton("⋯", primary = false, compact = true) { showMenu() }
         val menuParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -515,7 +537,7 @@ class MainActivity : Activity() {
         questionHint.ellipsize = TextUtils.TruncateAt.END
         composerRow.addView(questionHint, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        sendQuestionButton = actionButton("发送", primary = true, compact = false) { sendQuestion() }
+        sendQuestionButton = actionButton("发送", primary = true, compact = false) { onSendButtonTap() }
         composerRow.addView(sendQuestionButton)
     }
 
@@ -844,7 +866,12 @@ class MainActivity : Activity() {
             }
             questionHint.setTextColor(C_TEXT_FAINT)
             questionInput.isEnabled = true
-            sendQuestionButton.text = "发送"
+            if (waitingReply) {
+                questionHint.text = "等待回复中 · 可继续输入排队，或点「停止」中断"
+                sendQuestionButton.text = "停止"
+            } else {
+                sendQuestionButton.text = "发送"
+            }
         }
         refreshSendState()
     }
@@ -870,8 +897,14 @@ class MainActivity : Activity() {
         for (message in session.messages) {
             when (message.role) {
                 ROLE_USER -> {
+                    // 排队中的问题：蓝色高亮，点一下撤回
+                    val queued = message.text in questionQueue
                     val stamp = clockOfIso(message.ts)
-                    val label = text("你 · $stamp", 12f, C_USER_LABEL)
+                    val label = if (queued) {
+                        text("你 · $stamp · 排队中（点击撤回）", 12f, C_QUEUE_BLUE)
+                    } else {
+                        text("你 · $stamp", 12f, C_USER_LABEL)
+                    }
                     label.gravity = Gravity.END
                     val lp = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -881,10 +914,20 @@ class MainActivity : Activity() {
 
                     val bubble = LinearLayout(this)
                     bubble.orientation = LinearLayout.VERTICAL
-                    bubble.background = rounded(C_BG_ELEVATED, 14f, C_BORDER)
+                    bubble.background = if (queued) {
+                        rounded(C_QUEUE_BG, 14f, C_QUEUE_BLUE)
+                    } else {
+                        rounded(C_BG_ELEVATED, 14f, C_BORDER)
+                    }
                     bubble.setPadding(dp(this, 14f), dp(this, 10f), dp(this, 14f), dp(this, 10f))
-                    val body = text(message.text, 15f, C_TEXT)
+                    val body = text(message.text, 15f, if (queued) C_QUEUE_BLUE else C_TEXT)
                     bubble.addView(body)
+                    if (queued) {
+                        bubble.isClickable = true
+                        bubble.setOnClickListener { withdrawQueued(message.text) }
+                        label.isClickable = true
+                        label.setOnClickListener { withdrawQueued(message.text) }
+                    }
 
                     val wrap = LinearLayout(this)
                     wrap.gravity = Gravity.END
@@ -1176,7 +1219,8 @@ class MainActivity : Activity() {
         statusLabel.text = if (isSelfMode()) {
             session.statusText()
         } else if (waitingReply) {
-            "正在等 DeepSeek 回复……"
+            "正在等 DeepSeek 回复……" +
+                    if (questionQueue.isNotEmpty()) " · 队列 ${questionQueue.size}/$MAX_QUEUE" else ""
         } else {
             "AI 模式 · 直接回答 · 任务队列 ${
                 if (session.pendingTasks.isEmpty()) "空" else "还有 ${session.pendingTasks.size} 个（回 deepthink 处理）"
@@ -1229,6 +1273,19 @@ class MainActivity : Activity() {
         } else {
             startInlineQuestion()
         }
+    }
+
+    private fun onSendButtonTap() {
+        if (waitingReply && settings.mode == ThinkingMode.DEEPSEEK) {
+            // 输入框为空时按「停止」才中断；有内容则发出去排队
+            if (questionInput.text.toString().trim().isEmpty()) {
+                stopCurrentReply()
+            } else {
+                sendQuestion()
+            }
+            return
+        }
+        sendQuestion()
     }
 
     private fun sendQuestion() {
@@ -1345,7 +1402,7 @@ class MainActivity : Activity() {
     /** DeepSeek 模式：把问题发给 API，收到后以「已深度思考X秒：」回复写回会话。 */
     private fun submitToDeepSeek(question: String) {
         if (waitingReply) {
-            setStatus("上一条还在等 DeepSeek 回复", C_WARN)
+            enqueueQuestion(question)
             return
         }
         if (!settings.deepseekReady) {
@@ -1354,6 +1411,7 @@ class MainActivity : Activity() {
             return
         }
         waitingReply = true
+        inFlightQuestion = question
         questionInput.setText("")
         cancelInlineQuestion(clear = false)
         try {
@@ -1372,6 +1430,7 @@ class MainActivity : Activity() {
             aiHistoryPairs(),
             onSuccess = { reply ->
                 waitingReply = false
+                inFlightQuestion = null
                 // DeepSeek 的回答直接进会话（不走 submit_answer，避免和任务规则混淆）
                 session.addAiReply(reply.content, reply.elapsedSeconds, reply.reasoning, usage = reply.usage)
                 refreshSessionCopy()
@@ -1379,15 +1438,72 @@ class MainActivity : Activity() {
                 refreshStatus()
                 setStatus("DeepSeek 已回复（用时 ${formatSeconds(reply.elapsedSeconds)} 秒）", C_OK)
                 session.messages.lastOrNull()?.let { startTypewriter(it) }
+                pumpQueue()
             },
             onError = { message ->
                 waitingReply = false
+                inFlightQuestion = null
                 session.addPlainReply("⚠️ $message")
                 renderTranscript()
                 refreshStatus()
                 setStatus(message, C_WARN)
+                pumpQueue()
             },
         )
+    }
+
+    /** 等待回复时把新问题排进队列（最多 3 条）。 */
+    private fun enqueueQuestion(question: String) {
+        if (questionQueue.size >= MAX_QUEUE) {
+            setStatus("最多排 3 条，等当前回复完再发", C_WARN)
+            return
+        }
+        questionQueue.addLast(question)
+        questionInput.setText("")
+        cancelInlineQuestion(clear = false)
+        // 问题先记进会话，显示为「排队中」
+        try {
+            session.submitAiQuestion(question)
+        } catch (e: Exception) {
+            questionQueue.removeLast()
+            setStatus(e.message ?: "提问失败", C_WARN)
+            return
+        }
+        renderTranscript()
+        refreshStatus()
+        setStatus("已排队（${questionQueue.size}/$MAX_QUEUE），回复完自动发送", C_TEXT_DIM)
+    }
+
+    /** 当前回复结束后，自动发送队列里的下一条。 */
+    private fun pumpQueue() {
+        val next = questionQueue.removeFirstOrNull() ?: return
+        submitToDeepSeek(next)
+    }
+
+    /** 撤回队列里的某条（点排队标记时调用）。 */
+    private fun withdrawQueued(question: String) {
+        if (!questionQueue.remove(question)) return
+        session.withdrawQueuedQuestion(question)
+        renderTranscript()
+        refreshStatus()
+        setStatus("已撤回排队中的问题", C_TEXT_FAINT)
+    }
+
+    /** 停止当前请求：问题留在会话里并标记「已取消」。 */
+    private fun stopCurrentReply() {
+        if (!waitingReply) return
+        deepSeek.cancel()
+        waitingReply = false
+        val q = inFlightQuestion
+        inFlightQuestion = null
+        if (q != null) session.markCancelled(q)
+        renderTranscript()
+        refreshSessionCopy()
+        refreshTaskCard()
+        refreshStatus()
+        setStatus("已停止本次请求", C_TEXT_FAINT)
+        // 队列继续
+        pumpQueue()
     }
 
     private fun cancelInlineQuestion(clear: Boolean = true) {
@@ -1481,23 +1597,36 @@ class MainActivity : Activity() {
 
     private fun showMenu() {
         val items = arrayOf(
-            "外观",
-            "思考方式",
             "导出记录（Markdown）",
-            "修改提示语",
             "清空会话",
             "关于",
         )
         AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle(APP_TITLE)
+            .setTitle("更多")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> exportTranscript()
+                    1 -> confirmClear()
+                    else -> showAbout()
+                }
+            }
+            .show()
+    }
+
+    /** 设置入口：外观、思考方式、提示语。 */
+    private fun showSettings() {
+        val items = arrayOf(
+            "外观（主题 / 字号 / 背景图）",
+            "思考方式（deepthink / DeepSeek）",
+            "修改提示语",
+        )
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("设置")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> showAppearancePicker()
                     1 -> showModePicker()
-                    2 -> exportTranscript()
-                    3 -> editHoldPrompt()
-                    4 -> confirmClear()
-                    else -> showAbout()
+                    else -> editHoldPrompt()
                 }
             }
             .show()
@@ -2192,6 +2321,10 @@ class MainActivity : Activity() {
                 val pasted = keyInput.text.toString().trim()
                 if (pasted.isNotEmpty()) settings.apiKey = pasted
                 settings.model = selectedModel
+                if (chosen != ThinkingMode.DEEPSEEK) {
+                    // 切到非 DeepSeek：清空排队队列（正在等的那条会自然答完）
+                    questionQueue.clear()
+                }
                 settings.mode = chosen
                 applyModeToUi()
                 setStatus(

@@ -23,7 +23,7 @@ import java.util.UUID
 const val APP_NAME = "deepthink"
 const val APP_SUBTITLE = "deepthink"
 const val APP_TITLE = "$APP_NAME · $APP_SUBTITLE"
-const val VERSION = "1.7.0"
+const val VERSION = "1.7.1"
 
 /** 消息角色 */
 const val ROLE_USER = "user"     // 用户提出的问题
@@ -356,6 +356,29 @@ class Session(
     fun addPlainReply(text: String) {
         messages.add(Message(role = ROLE_SYSTEM, text = text))
         save()
+    }
+
+    /**
+     * 用户取消了一次 AI 请求：问题留在会话里，后面补一条「已取消」标记。
+     */
+    fun markCancelled(question: String) {
+        messages.add(
+            Message(
+                role = ROLE_SYSTEM,
+                text = "已取消：$question",
+                source = ThinkingMode.DEEPSEEK,
+            )
+        )
+        save()
+    }
+
+    /** 撤回队列里还没发出去的提问（连同它在会话里的那条一起删掉）。 */
+    fun withdrawQueuedQuestion(question: String): Boolean {
+        val index = messages.indexOfLast { it.role == ROLE_USER && it.text == question }
+        if (index < 0) return false
+        messages.removeAt(index)
+        save()
+        return true
     }
 
     // ------------------------------------------------------------ 命令：其他
