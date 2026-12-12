@@ -10,7 +10,6 @@
  */
 package com.deepthink.android
 
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
@@ -37,12 +36,10 @@ import android.view.inputmethod.EditorInfo
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -210,6 +207,13 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (appearance.themeMode == ThemeMode.SYSTEM) {
+            rebuildForAppearance()
+        }
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         // 作答框被别的窗口打断（切走、锁屏）时恢复计时
@@ -247,7 +251,7 @@ class MainActivity : Activity() {
         val systemDark = (resources.configuration.uiMode and
                 android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
                 android.content.res.Configuration.UI_MODE_NIGHT_YES
-        ThemeHolder.current = Palettes.resolve(appearance.themeMode, systemDark, null)
+        ThemeHolder.current = Palettes.resolve(appearance.themeMode, systemDark)
         textScaleFactor = TextScale.factor(appearance.textScale)
         applySystemBars()
     }
@@ -296,8 +300,21 @@ class MainActivity : Activity() {
      * 外观设置改完后重建 Activity，让背景 / 卡片 / 文字一起换。
      * （之前只 setContentView 一个新 View 会导致背景层没刷新，只有文字变了。）
      */
+    /**
+     * 外观设置改完后，在当前 Activity 里重建整棵视图树。
+     *
+     * 不用 recreate()：实测在部分设备上它根本不触发重建，表现就是「改设置没反应」。
+     * 这里直接重新 setContentView + buildUi，所有颜色 / 字号 / 背景图都会重新画。
+     */
     private fun rebuildForAppearance() {
-        recreate()
+        applyAppearance()
+        // 清掉旧视图，避免两层叠加
+        setContentView(FrameLayout(this))
+        buildUi()
+        applyModeToUi()
+        showPage(page, animate = false)
+        refreshAll()
+        updateNav()
     }
 
     // ------------------------------------------------------------ 构建界面
@@ -744,8 +761,8 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------ 页面切换
 
-    private fun showPage(target: Int) {
-        val switching = target != page
+    private fun showPage(target: Int, animate: Boolean = true) {
+        val switching = animate && target != page
         // 没有任务时也可以进任务页，界面会提示为空
         page = target
         val incoming = if (page == PAGE_CHAT) chatPage else taskPage
@@ -1517,7 +1534,7 @@ class MainActivity : Activity() {
                 val ok = BackgroundImage.importFrom(this, uri)
                 runOnUiThread {
                     if (ok) {
-                        recreate()
+                        rebuildForAppearance()
                     } else {
                         Toast.makeText(this, "图片读取失败，换一张试试", Toast.LENGTH_LONG).show()
                     }
@@ -1704,6 +1721,36 @@ class MainActivity : Activity() {
             scaleViews.add(v to scale)
         }
 
+        // 选中样式 + 点击绑定（1.6.0 漏掉了这段，导致点了没有任何反应）
+        fun paintTheme() {
+            for ((v, mode) in themeViews) {
+                val on = mode == pendingTheme
+                v.setTextColor(if (on) Color.WHITE else C_TEXT_DIM)
+                v.background = if (on) rounded(C_ACCENT, 9f, null) else null
+            }
+        }
+        fun paintScale() {
+            for ((v, scale) in scaleViews) {
+                val on = scale == pendingScale
+                v.setTextColor(if (on) Color.WHITE else C_TEXT_DIM)
+                v.background = if (on) rounded(C_ACCENT, 9f, null) else null
+            }
+        }
+        for ((v, mode) in themeViews) {
+            v.setOnClickListener {
+                pendingTheme = mode
+                paintTheme()
+            }
+        }
+        for ((v, scale) in scaleViews) {
+            v.setOnClickListener {
+                pendingScale = scale
+                paintScale()
+            }
+        }
+        paintTheme()
+        paintScale()
+
         // 背景图
         content.addView(sectionLabel("背景图", dpF(16)))
         val bgNote = text("选一张图片当背景；卡片会自动加半透明遮罩，保证文字看得清", 12f, C_TEXT_FAINT)
@@ -1743,7 +1790,7 @@ class MainActivity : Activity() {
                 .setMessage("移除后恢复主题纯色背景。")
                 .setPositiveButton("移除") { _, _ ->
                     BackgroundImage.remove(this)
-                    recreate()
+                    rebuildForAppearance()
                 }
                 .setNegativeButton("取消", null)
                 .show()
@@ -1819,9 +1866,12 @@ class MainActivity : Activity() {
                 appearance.textScale = pendingScale
                 appearance.backgroundBlur = blurBar.progress
                 appearance.backgroundAlpha = alphaBar.progress
-                if (themeChanged || scaleChanged || blurChanged || alphaChanged) {
-                    recreate()
-                }
+                // 不看 changed 标记，一律重建：判断逻辑出错时会表现为「保存了没反应」
+                rebuildForAppearance()
+                setStatus(
+                    "外观已更新（主题=$pendingTheme，底色=${if (ThemeHolder.current.isDark) "深" else "浅"}）",
+                    C_OK
+                )
             }
             .setNegativeButton("取消", null)
             .create()

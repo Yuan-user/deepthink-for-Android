@@ -8,7 +8,6 @@ package com.deepthink.android
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.graphics.Color
 
 /** 主题模式 */
 object ThemeMode {
@@ -113,59 +112,14 @@ object Palettes {
         isDark = false,
     )
 
-    /** 可选背景色（深色 / 浅色各一组），用户也可以自定义 */
-    val DARK_BG_PRESETS = listOf(
-        "0B0D12", "101014", "0D1117", "12100E", "0F1412", "141018",
-    )
-    val LIGHT_BG_PRESETS = listOf(
-        "F5F6FA", "FFFFFF", "F6F3EE", "F0F6F3", "F4F1F8", "EEF2F7",
-    )
-
-    /** 根据模式与自定义背景色得到配色 */
-    fun resolve(mode: String, systemDark: Boolean, customBg: String?): Palette {
+    /** 根据当前模式解析出配色（背景图由 BackgroundImage 单独处理，不影响配色）。 */
+    fun resolve(mode: String, systemDark: Boolean): Palette {
         val useDark = when (mode) {
             ThemeMode.LIGHT -> false
             ThemeMode.DARK -> true
             else -> systemDark
         }
-        val base = if (useDark) DARK else LIGHT
-        if (customBg.isNullOrBlank()) return base
-        val bg = try {
-            Color.parseColor("#$customBg")
-        } catch (e: Exception) {
-            return base
-        }
-        return recolor(base, bg)
-    }
-
-    /** 用自定义背景色重新推导一套配色（保持对比度） */
-    private fun recolor(base: Palette, bg: Int): Palette {
-        fun isDark(c: Int) = (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)) < 128
-        val darkBg = isDark(bg)
-        if (darkBg == base.isDark && bg == base.bgApp) return base
-        fun mix(a: Int, b: Int, t: Float): Int = Color.rgb(
-            (Color.red(a) * (1 - t) + Color.red(b) * t).toInt(),
-            (Color.green(a) * (1 - t) + Color.green(b) * t).toInt(),
-            (Color.blue(a) * (1 - t) + Color.blue(b) * t).toInt(),
-        )
-        val toward = if (darkBg) Color.WHITE else Color.BLACK
-        val panel = mix(bg, toward, if (darkBg) 0.04f else 0.0f)
-        val card = mix(bg, toward, if (darkBg) 0.07f else 0.0f)
-        val input = mix(bg, toward, if (darkBg) 0.05f else 0.03f)
-        val elevated = mix(bg, toward, if (darkBg) 0.10f else 0.06f)
-        val border = mix(bg, toward, if (darkBg) 0.16f else 0.12f)
-        val theme = if (darkBg) DARK else LIGHT
-        return base.copy(
-            bgApp = bg,
-            bgSidebar = panel,
-            bgCard = card,
-            bgInput = input,
-            bgElevated = elevated,
-            border = border,
-            text = theme.text,
-            textDim = theme.textDim,
-            textFaint = theme.textFaint,
-        )
+        return if (useDark) DARK else LIGHT
     }
 }
 

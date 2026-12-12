@@ -8,10 +8,7 @@ package com.deepthink.android
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.RenderEffect
-import android.graphics.Shader
 import android.net.Uri
-import android.os.Build
 import android.util.Log
 import java.io.File
 
