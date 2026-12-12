@@ -183,14 +183,20 @@ class Appearance(context: Context) {
         get() = prefs.getString(K_SCALE, TextScale.NORMAL) ?: TextScale.NORMAL
         set(v) = prefs.edit().putString(K_SCALE, v).apply()
 
-    /** 自定义背景色（RRGGBB），空表示用主题默认 */
-    var customBackground: String
-        get() = prefs.getString(K_BG, "") ?: ""
-        set(v) = prefs.edit().putString(K_BG, v.trim().uppercase()).apply()
+    /** 背景图模糊度 0~100 */
+    var backgroundBlur: Int
+        get() = prefs.getInt(K_BLUR, 40)
+        set(v) = prefs.edit().putInt(K_BLUR, v.coerceIn(0, 100)).apply()
+
+    /** 背景图不透明度 0~100（0 = 不可见，100 = 原图） */
+    var backgroundAlpha: Int
+        get() = prefs.getInt(K_ALPHA, 70)
+        set(v) = prefs.edit().putInt(K_ALPHA, v.coerceIn(0, 100)).apply()
 
     private companion object {
         const val K_MODE = "theme_mode"
         const val K_SCALE = "text_scale"
-        const val K_BG = "custom_bg"
+        const val K_BLUR = "bg_blur"
+        const val K_ALPHA = "bg_alpha"
     }
 }

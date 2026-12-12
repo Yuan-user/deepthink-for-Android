@@ -247,9 +247,34 @@ class MainActivity : Activity() {
         val systemDark = (resources.configuration.uiMode and
                 android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
                 android.content.res.Configuration.UI_MODE_NIGHT_YES
-        ThemeHolder.current = Palettes.resolve(appearance.themeMode, systemDark, appearance.customBackground)
+        ThemeHolder.current = Palettes.resolve(appearance.themeMode, systemDark, null)
         textScaleFactor = TextScale.factor(appearance.textScale)
         applySystemBars()
+    }
+
+    /**
+     * 把用户选的图片铺到界面最底层，并按设置做模糊和透明度。
+     * 返回是否真的画了背景图。
+     */
+    private fun applyBackgroundImage(): Boolean {
+        val bitmap = BackgroundImage.load(this) ?: return false
+        val imageView = ImageView(this)
+        imageView.scaleType = ImageView.ScaleType.CENTER_CROP
+        imageView.setImageBitmap(bitmap)
+        imageView.alpha = appearance.backgroundAlpha / 100f
+        // 模糊：Android 12+ 用 RenderEffect，低版本靠缩小再放大近似
+        val radius = 1f + appearance.backgroundBlur / 100f * 24f
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            imageView.setRenderEffect(
+                android.graphics.RenderEffect.createBlurEffect(radius, radius, android.graphics.Shader.TileMode.CLAMP)
+            )
+        } else {
+            imageView.scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        root.addView(imageView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+        return true
     }
 
     /** 状态栏 / 导航栏跟随主题。 */
@@ -279,8 +304,9 @@ class MainActivity : Activity() {
 
     private fun buildUi() {
         root = FrameLayout(this)
-        root.setBackgroundColor(C_BG_APP)
-
+        // 背景图铺在最底层；有图时根节点不再画纯色
+        val hasBackground = applyBackgroundImage()
+        root.setBackgroundColor(if (hasBackground) Color.TRANSPARENT else C_BG_APP)
         val column = LinearLayout(this)
         column.orientation = LinearLayout.VERTICAL
         root.addView(column)
@@ -290,7 +316,7 @@ class MainActivity : Activity() {
 
         // 页面区域
         val pages = FrameLayout(this)
-        pages.setBackgroundColor(C_BG_APP)
+        pages.setBackgroundColor(if (BackgroundImage.exists(this)) Color.TRANSPARENT else C_BG_APP)
         pages.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
         )
@@ -298,7 +324,7 @@ class MainActivity : Activity() {
 
         chatPage = LinearLayout(this)
         chatPage.orientation = LinearLayout.VERTICAL
-        chatPage.setBackgroundColor(C_BG_APP)
+        chatPage.setBackgroundColor(if (BackgroundImage.exists(this)) Color.TRANSPARENT else C_BG_APP)
         pages.addView(chatPage, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ))
@@ -306,7 +332,7 @@ class MainActivity : Activity() {
 
         taskPage = LinearLayout(this)
         taskPage.orientation = LinearLayout.VERTICAL
-        taskPage.setBackgroundColor(C_BG_APP)
+        taskPage.setBackgroundColor(if (BackgroundImage.exists(this)) Color.TRANSPARENT else C_BG_APP)
         taskPage.visibility = View.GONE
         pages.addView(taskPage, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
@@ -329,7 +355,7 @@ class MainActivity : Activity() {
         bar.orientation = LinearLayout.HORIZONTAL
         bar.gravity = Gravity.CENTER_VERTICAL
         bar.setPadding(dp(this, 18f), dp(this, 12f), dp(this, 8f), dp(this, 12f))
-        bar.setBackgroundColor(C_BG_APP)
+        bar.setBackgroundColor(if (BackgroundImage.exists(this)) Color.TRANSPARENT else C_BG_APP)
 
         val logo = ImageView(this)
         logo.setImageResource(R.mipmap.ic_launcher)
@@ -1483,6 +1509,22 @@ class MainActivity : Activity() {
     @Deprecated("旧式 onActivityResult，为了不引入 AndroidX 保留")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_PICK_BACKGROUND) {
+            if (resultCode != RESULT_OK || data?.data == null) return
+            val uri = data.data!!
+            // 复制图片可能要几百毫秒，放到后台线程
+            Thread {
+                val ok = BackgroundImage.importFrom(this, uri)
+                runOnUiThread {
+                    if (ok) {
+                        recreate()
+                    } else {
+                        Toast.makeText(this, "图片读取失败，换一张试试", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }.start()
+            return
+        }
         if (requestCode != REQUEST_EXPORT) return
         if (resultCode != RESULT_OK || data?.data == null) {
             setStatus("已取消导出", C_TEXT_FAINT)
@@ -1662,120 +1704,123 @@ class MainActivity : Activity() {
             scaleViews.add(v to scale)
         }
 
-        // 背景色
-        content.addView(sectionLabel("背景色", dpF(16)))
-        val bgNote = text("选一个预设，或点「自定义」输入色值（如 1A1B2E）", 12f, C_TEXT_FAINT)
+        // 背景图
+        content.addView(sectionLabel("背景图", dpF(16)))
+        val bgNote = text("选一张图片当背景；卡片会自动加半透明遮罩，保证文字看得清", 12f, C_TEXT_FAINT)
         bgNote.setPadding(dpF(2), dpF(4), 0, 0)
         content.addView(bgNote)
 
-        var pendingBg = appearance.customBackground
-        val presets = Palettes.DARK_BG_PRESETS + Palettes.LIGHT_BG_PRESETS
-        val swatchRows = LinearLayout(this)
-        swatchRows.orientation = LinearLayout.HORIZONTAL
-        content.addView(swatchRows, LinearLayout.LayoutParams(
+        val bgRow = LinearLayout(this)
+        bgRow.orientation = LinearLayout.HORIZONTAL
+        bgRow.gravity = Gravity.CENTER_VERTICAL
+        content.addView(bgRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dpF(8) })
-        val swatches = mutableListOf<Pair<TextView, String>>()
-        for (hex in presets) {
-            val chip = TextView(this)
-            chip.text = ""
-            chip.setBackgroundColor(Color.parseColor("#$hex"))
-            chip.isClickable = true
-            val lp = LinearLayout.LayoutParams(dpF(30), dpF(30))
-            lp.marginEnd = dpF(8)
-            swatchRows.addView(chip, lp)
-            swatches.add(chip to hex)
-        }
 
-        fun paintTheme() {
-            for ((v, mode) in themeViews) {
-                val on = mode == pendingTheme
-                v.setTextColor(if (on) Color.WHITE else C_TEXT_DIM)
-                v.background = if (on) rounded(C_ACCENT, 9f, null) else null
+        val hasImage = BackgroundImage.exists(this)
+        val bgStatus = text(
+            if (hasImage) "已设置背景图" else "未设置，使用主题纯色背景",
+            12.5f, if (hasImage) C_OK else C_TEXT_FAINT
+        )
+        bgRow.addView(bgStatus, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val pickImage = actionButton("选择图片", primary = false, compact = true) {
+            val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+            }
+            try {
+                startActivityForResult(Intent.createChooser(intent, "选择背景图"), REQUEST_PICK_BACKGROUND)
+            } catch (e: Exception) {
+                Toast.makeText(this, "没有找到可用的图片选择器", Toast.LENGTH_SHORT).show()
             }
         }
-        fun paintScale() {
-            for ((v, scale) in scaleViews) {
-                val on = scale == pendingScale
-                v.setTextColor(if (on) Color.WHITE else C_TEXT_DIM)
-                v.background = if (on) rounded(C_ACCENT, 9f, null) else null
-            }
-        }
-        fun paintSwatches() {
-            for ((chip, hex) in swatches) {
-                val on = hex.equals(pendingBg, ignoreCase = true)
-                chip.background = if (on) {
-                    rounded(Color.parseColor("#$hex"), 10f, C_ACCENT).apply {
-                        setStroke(dpF(3), C_ACCENT)
-                    }
-                } else {
-                    rounded(Color.parseColor("#$hex"), 10f, C_BORDER)
+        bgRow.addView(pickImage)
+
+        val removeImage = actionButton("移除", primary = false, compact = true) {
+            AlertDialog.Builder(this)
+                .setTitle("移除背景图")
+                .setMessage("移除后恢复主题纯色背景。")
+                .setPositiveButton("移除") { _, _ ->
+                    BackgroundImage.remove(this)
+                    recreate()
                 }
-            }
+                .setNegativeButton("取消", null)
+                .show()
         }
-
-        val customRow = LinearLayout(this)
-        customRow.orientation = LinearLayout.HORIZONTAL
-        customRow.gravity = Gravity.CENTER_VERTICAL
-        content.addView(customRow, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dpF(10) })
-        val bgInput = EditText(this)
-        bgInput.hint = "RRGGBB，留空用主题默认"
-        bgInput.setText(appearance.customBackground)
-        bgInput.setSingleLine(true)
-        bgInput.textSize = 13f * textScaleFactor
-        bgInput.setTextColor(C_TEXT)
-        bgInput.setHintTextColor(C_TEXT_FAINT)
-        bgInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
-        bgInput.setPadding(dpF(12), dpF(8), dpF(12), dpF(8))
-        customRow.addView(bgInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val clearBg = actionButton("恢复默认", primary = false, compact = true) {
-            pendingBg = ""
-            bgInput.setText("")
-            paintSwatches()
-        }
-        val clearLp = LinearLayout.LayoutParams(
+        removeImage.isEnabled = hasImage
+        removeImage.alpha = if (hasImage) 1f else 0.45f
+        val removeLp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         )
-        clearLp.marginStart = dpF(8)
-        customRow.addView(clearBg, clearLp)
+        removeLp.marginStart = dpF(8)
+        bgRow.addView(removeImage, removeLp)
 
-        for ((v, mode) in themeViews) {
-            v.setOnClickListener { pendingTheme = mode; paintTheme() }
-        }
-        for ((v, scale) in scaleViews) {
-            v.setOnClickListener { pendingScale = scale; paintScale() }
-        }
-        for ((chip, hex) in swatches) {
-            chip.setOnClickListener {
-                pendingBg = hex
-                bgInput.setText(hex)
-                paintSwatches()
+        // 模糊度
+        content.addView(sectionLabel("模糊度", dpF(14)))
+        val blurValue = text("${appearance.backgroundBlur}%", 12f, C_TEXT_DIM)
+        val blurRow = LinearLayout(this)
+        blurRow.orientation = LinearLayout.HORIZONTAL
+        blurRow.gravity = Gravity.CENTER_VERTICAL
+        content.addView(blurRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(2) })
+        val blurBar = android.widget.SeekBar(this)
+        blurBar.max = 100
+        blurBar.progress = appearance.backgroundBlur
+        blurRow.addView(blurBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val blurLabelLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        blurLabelLp.marginStart = dpF(8)
+        blurRow.addView(blurValue, blurLabelLp)
+        blurBar.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                blurValue.text = "$progress%"
             }
-        }
+            override fun onStartTrackingTouch(bar: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(bar: android.widget.SeekBar?) {}
+        })
 
-        paintTheme()
-        paintScale()
-        paintSwatches()
+        // 背景图不透明度
+        content.addView(sectionLabel("背景图不透明度", dpF(14)))
+        val alphaValue = text("${appearance.backgroundAlpha}%", 12f, C_TEXT_DIM)
+        val alphaRow = LinearLayout(this)
+        alphaRow.orientation = LinearLayout.HORIZONTAL
+        alphaRow.gravity = Gravity.CENTER_VERTICAL
+        content.addView(alphaRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(2) })
+        val alphaBar = android.widget.SeekBar(this)
+        alphaBar.max = 100
+        alphaBar.progress = appearance.backgroundAlpha
+        alphaRow.addView(alphaBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val alphaLabelLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        alphaLabelLp.marginStart = dpF(8)
+        alphaRow.addView(alphaValue, alphaLabelLp)
+        alphaBar.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                alphaValue.text = "$progress%"
+            }
+            override fun onStartTrackingTouch(bar: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(bar: android.widget.SeekBar?) {}
+        })
 
         AlertDialog.Builder(this)
             .setView(content)
             .setPositiveButton("保存") { _, _ ->
-                val typed = bgInput.text.toString().trim().removePrefix("#").uppercase()
-                if (typed.isNotEmpty() && typed.length != 6) {
-                    Toast.makeText(this, "背景色要 6 位十六进制，比如 1A1B2E", Toast.LENGTH_LONG).show()
-                    return@setPositiveButton
-                }
                 val themeChanged = pendingTheme != appearance.themeMode
                 val scaleChanged = pendingScale != appearance.textScale
-                val bgChanged = typed != appearance.customBackground
+                val blurChanged = blurBar.progress != appearance.backgroundBlur
+                val alphaChanged = alphaBar.progress != appearance.backgroundAlpha
                 appearance.themeMode = pendingTheme
                 appearance.textScale = pendingScale
-                appearance.customBackground = typed
-                if (themeChanged || scaleChanged || bgChanged) {
-                    rebuildForAppearance()
-                    setStatus("外观已更新", C_OK)
+                appearance.backgroundBlur = blurBar.progress
+                appearance.backgroundAlpha = alphaBar.progress
+                if (themeChanged || scaleChanged || blurChanged || alphaChanged) {
+                    recreate()
                 }
             }
             .setNegativeButton("取消", null)
@@ -2194,6 +2239,7 @@ class MainActivity : Activity() {
         private const val DESC_PUBLIC = "嘿 bro 我发现这玩意比大脑反应快多了"
 
         private const val REQUEST_EXPORT = 1001
+        private const val REQUEST_PICK_BACKGROUND = 1002
         private const val STATE_PAGE = "page"
         private const val STATE_DRAFT = "draft"
     }

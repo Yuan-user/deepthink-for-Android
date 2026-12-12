@@ -23,7 +23,7 @@ import java.util.UUID
 const val APP_NAME = "deepthink"
 const val APP_SUBTITLE = "deepthink"
 const val APP_TITLE = "$APP_NAME · $APP_SUBTITLE"
-const val VERSION = "1.5.1"
+const val VERSION = "1.6.0"
 
 /** 消息角色 */
 const val ROLE_USER = "user"     // 用户提出的问题
