@@ -796,6 +796,11 @@ class MainActivity : Activity() {
                         typingBodyView = bodyView
                     }
 
+                    // 本次用量：只在有 usage 的 AI 回复上显示
+                    message.usage?.let { usage ->
+                        if (!typingThis) addUsageLine(transcript, usage)
+                    }
+
                     // 思考链：有 reasoning 时给一个可展开/收起的块
                     val reasoning = message.reasoning
                     if (!reasoning.isNullOrBlank() && !typingThis) {
@@ -909,6 +914,29 @@ class MainActivity : Activity() {
 
     private fun refreshSendAnswerState() {
         // 发送按钮在计时期间始终可点，空答案由 sendAnswer() 拦下并提示
+    }
+
+    /** 本次请求的 token 用量 + 占上下文窗口的比例。 */
+    private fun addUsageLine(container: LinearLayout, usage: TokenUsage) {
+        val percent = usage.promptTokens.toDouble() / CONTEXT_WINDOW * 100
+        val percentText = if (percent < 0.01) "<0.01" else String.format(Locale.US, "%.2f", percent)
+        val line = text(
+            "输入 ${formatTokens(usage.promptTokens)} · 输出 ${formatTokens(usage.completionTokens)}" +
+                    " · 合计 ${formatTokens(usage.totalTokens)} · 上下文 ${percentText}%",
+            11.5f, C_TEXT_FAINT
+        )
+        val lp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        lp.topMargin = dp(this, 4f)
+        container.addView(line, lp)
+    }
+
+    /** 1234 -> 1,234；超过 100 万用 1.2M */
+    private fun formatTokens(value: Int): String = when {
+        value >= 1_000_000 -> String.format(Locale.US, "%.1fM", value / 1_000_000.0)
+        value >= 1_000 -> String.format(Locale.US, "%,d", value)
+        else -> value.toString()
     }
 
     /** 思考链：默认收起的「思考过程」块，点标题展开/收起。 */
@@ -1220,7 +1248,7 @@ class MainActivity : Activity() {
             onSuccess = { reply ->
                 waitingReply = false
                 // DeepSeek 的回答直接进会话（不走 submit_answer，避免和任务规则混淆）
-                session.addAiReply(reply.content, reply.elapsedSeconds, reply.reasoning)
+                session.addAiReply(reply.content, reply.elapsedSeconds, reply.reasoning, usage = reply.usage)
                 refreshSessionCopy()
                 refreshTaskCard()
                 refreshStatus()

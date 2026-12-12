@@ -23,7 +23,7 @@ import java.util.UUID
 const val APP_NAME = "deepthink"
 const val APP_SUBTITLE = "deepthink"
 const val APP_TITLE = "$APP_NAME · $APP_SUBTITLE"
-const val VERSION = "1.3.3"
+const val VERSION = "1.4.0"
 
 /** 消息角色 */
 const val ROLE_USER = "user"     // 用户提出的问题
@@ -35,6 +35,9 @@ const val TASK_PENDING = "pending"
 const val TASK_DONE = "done"
 
 const val THINKING_HEADER = "已深度思考%s秒："
+
+/** DeepSeek V4 系列的上下文窗口（1M tokens）。 */
+const val CONTEXT_WINDOW = 1_000_000
 const val DEFAULT_HOLD_PROMPT = "我还不能回答你，请先完成当前任务。"
 
 /**
@@ -81,6 +84,8 @@ data class Message(
     val reasoning: String? = null,
     /** 回复来源：deepthink 自己作答 / DeepSeek / 公益版；用于判断哪些能作为上下文 */
     val source: String? = null,
+    /** DeepSeek 本次请求的 token 用量（老消息没有） */
+    val usage: TokenUsage? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("role", role)
@@ -89,6 +94,17 @@ data class Message(
         seconds?.let { put("seconds", it) }
         reasoning?.let { put("reasoning", it) }
         source?.let { put("source", it) }
+        usage?.let {
+            put(
+                "usage",
+                JSONObject()
+                    .put("prompt", it.promptTokens)
+                    .put("completion", it.completionTokens)
+                    .put("total", it.totalTokens)
+                    .put("cache_hit", it.cacheHitTokens)
+                    .put("cache_miss", it.cacheMissTokens)
+            )
+        }
     }
 
     companion object {
@@ -99,6 +115,15 @@ data class Message(
             seconds = if (data.has("seconds") && !data.isNull("seconds")) data.optDouble("seconds") else null,
             reasoning = if (data.has("reasoning") && !data.isNull("reasoning")) data.optString("reasoning") else null,
             source = if (data.has("source") && !data.isNull("source")) data.optString("source") else null,
+            usage = data.optJSONObject("usage")?.let {
+                TokenUsage(
+                    promptTokens = it.optInt("prompt", 0),
+                    completionTokens = it.optInt("completion", 0),
+                    totalTokens = it.optInt("total", 0),
+                    cacheHitTokens = it.optInt("cache_hit", 0),
+                    cacheMissTokens = it.optInt("cache_miss", 0),
+                )
+            },
         )
     }
 }
@@ -312,6 +337,7 @@ class Session(
         elapsedSeconds: Double,
         reasoning: String? = null,
         source: String = ThinkingMode.DEEPSEEK,
+        usage: TokenUsage? = null,
     ) {
         messages.add(
             Message(
@@ -320,6 +346,7 @@ class Session(
                 seconds = elapsedSeconds,
                 reasoning = reasoning?.trim()?.ifEmpty { null },
                 source = source,
+                usage = usage,
             )
         )
         save()
@@ -345,6 +372,9 @@ class Session(
         save()
         onHoldPromptChanged?.invoke()
     }
+
+    /** 上下文窗口上限：V4 系列为 1M tokens。 */
+    val contextWindow: Int get() = CONTEXT_WINDOW
 
     fun transcriptMarkdown(): String {
         val lines = mutableListOf<String>()

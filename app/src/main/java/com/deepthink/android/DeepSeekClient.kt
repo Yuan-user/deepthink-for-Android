@@ -28,6 +28,17 @@ data class DeepSeekReply(
     val content: String,
     val reasoning: String?,
     val elapsedSeconds: Double,
+    /** 本次请求的 token 用量；老版本接口没返回时为 null */
+    val usage: TokenUsage? = null,
+)
+
+/** DeepSeek 返回的 usage 字段 */
+data class TokenUsage(
+    val promptTokens: Int,
+    val completionTokens: Int,
+    val totalTokens: Int,
+    val cacheHitTokens: Int,
+    val cacheMissTokens: Int,
 )
 
 class DeepSeekClient(private val settings: AppSettings) {
@@ -200,10 +211,22 @@ class DeepSeekClient(private val settings: AppSettings) {
             val content = message.optString("content", "").trim()
             if (content.isEmpty()) throw ApiException("返回了空内容")
             val reasoning = message.optString("reasoning_content", "").trim().ifEmpty { null }
-            return DeepSeekReply(content, reasoning, 0.0)
+            return DeepSeekReply(content, reasoning, 0.0, parseUsage(json))
         } finally {
             connection.disconnect()
         }
+    }
+
+    /** 解析 usage；接口没返回或字段缺失时返回 null。 */
+    private fun parseUsage(json: JSONObject): TokenUsage? {
+        val usage = json.optJSONObject("usage") ?: return null
+        return TokenUsage(
+            promptTokens = usage.optInt("prompt_tokens", 0),
+            completionTokens = usage.optInt("completion_tokens", 0),
+            totalTokens = usage.optInt("total_tokens", 0),
+            cacheHitTokens = usage.optInt("prompt_cache_hit_tokens", 0),
+            cacheMissTokens = usage.optInt("prompt_cache_miss_tokens", 0),
+        )
     }
 
     private fun httpErrorMessage(code: Int, body: String): String {
