@@ -28,6 +28,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
+import android.text.SpannableStringBuilder
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -137,6 +138,9 @@ class MainActivity : Activity() {
     /** 打字机节奏：每个 tick 增加的字符数（中文 1~2 字比较自然） */
     private val typingStep = 2
     private val typingIntervalMs = 28L
+
+    /** 「思考方式」面板里的 Key 掩码显示 */
+    private lateinit var keyMaskView: TextView
 
     /** 「思考方式」面板里的余额卡片 */
     private lateinit var balanceAmount: TextView
@@ -780,14 +784,22 @@ class MainActivity : Activity() {
                     val fullBody = message.text.substringAfter('\n', "")
                     val typingThis = typingMessage === message
                     val body = if (typingThis) fullBody.take(typingShown) else fullBody
-                    val bodyView = text(body, 15f, C_REPLY_BODY)
+                    val bodyView = text("", 15f, C_REPLY_BODY)
                     bodyView.setLineSpacing(dp(this, 3f).toFloat(), 1f)
                     bodyView.setPadding(dp(this, 2f), dp(this, 4f), dp(this, 8f), dp(this, 4f))
+                    bodyView.text = SimpleMarkdown.render(body).let { rendered ->
+                        if (typingThis) SpannableStringBuilder(rendered).append("▍") else rendered
+                    }
                     transcript.addView(bodyView)
                     if (typingThis) {
                         // 光标：还在打字时在末尾闪一个「▍」
-                        bodyView.append("▍")
                         typingBodyView = bodyView
+                    }
+
+                    // 思考链：有 reasoning 时给一个可展开/收起的块
+                    val reasoning = message.reasoning
+                    if (!reasoning.isNullOrBlank() && !typingThis) {
+                        addReasoningBlock(transcript, reasoning, message.ts)
                     }
 
                     val stamp = text("deepthink · ${clockOfIso(message.ts)}", 12f, C_TEXT_FAINT)
@@ -899,6 +911,40 @@ class MainActivity : Activity() {
         // 发送按钮在计时期间始终可点，空答案由 sendAnswer() 拦下并提示
     }
 
+    /** 思考链：默认收起的「思考过程」块，点标题展开/收起。 */
+    private fun addReasoningBlock(container: LinearLayout, reasoning: String, ts: String) {
+        val wrap = LinearLayout(this)
+        wrap.orientation = LinearLayout.VERTICAL
+        wrap.background = rounded(C_BG_CARD, 10f, C_BORDER)
+        wrap.setPadding(dp(this, 12f), dp(this, 8f), dp(this, 12f), dp(this, 8f))
+        val lp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        lp.topMargin = dp(this, 6f)
+        container.addView(wrap, lp)
+
+        val head = text("▸ 思考过程", 13f, C_TEXT_DIM, bold = true)
+        head.setPadding(0, dp(this, 2f), 0, dp(this, 2f))
+        wrap.addView(head)
+
+        val body = text("", 12.5f, C_TEXT_FAINT)
+        body.setLineSpacing(dp(this, 2f).toFloat(), 1f)
+        body.visibility = View.GONE
+        body.text = SimpleMarkdown.render(reasoning)
+        body.setPadding(0, dp(this, 6f), 0, dp(this, 2f))
+        wrap.addView(body)
+
+        var expanded = false
+        val toggle = {
+            expanded = !expanded
+            body.visibility = if (expanded) View.VISIBLE else View.GONE
+            head.text = if (expanded) "▾ 思考过程" else "▸ 思考过程"
+            if (expanded) scrollTranscriptToBottom()
+        }
+        head.setOnClickListener { toggle() }
+        wrap.setOnClickListener { toggle() }
+    }
+
     // ------------------------------------------------------------ 打字机动画
 
     private var typingBodyView: TextView? = null
@@ -917,7 +963,13 @@ class MainActivity : Activity() {
                 val view = typingBodyView
                 if (view != null) {
                     val full = message.text.substringAfter('\n', "")
-                    view.text = full.take(typingShown) + if (typingShown < fullLength) "▍" else ""
+                    val partial = full.take(typingShown)
+                    val rendered = SimpleMarkdown.render(partial)
+                    view.text = if (typingShown < fullLength) {
+                        SpannableStringBuilder(rendered).append("▍")
+                    } else {
+                        rendered
+                    }
                 }
                 if (typingShown < fullLength) {
                     handler.postDelayed(this, typingIntervalMs)
@@ -1139,7 +1191,7 @@ class MainActivity : Activity() {
             onSuccess = { reply ->
                 waitingReply = false
                 // DeepSeek 的回答直接进会话（不走 submit_answer，避免和任务规则混淆）
-                session.addAiReply(reply.content, reply.elapsedSeconds)
+                session.addAiReply(reply.content, reply.elapsedSeconds, reply.reasoning)
                 refreshSessionCopy()
                 refreshTaskCard()
                 refreshStatus()
@@ -1544,18 +1596,61 @@ class MainActivity : Activity() {
         deepSeekBox.addView(keyTitle, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dpF(14) })
+        // Key 区：已保存的 Key 永远不显示明文，只显示掩码；要换就粘贴新的，要删就点「删除」
+        val hasKey = settings.apiKey.isNotBlank()
+        val keyRow = LinearLayout(this)
+        keyRow.orientation = LinearLayout.HORIZONTAL
+        keyRow.gravity = Gravity.CENTER_VERTICAL
+        deepSeekBox.addView(keyRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+
         val keyInput = EditText(this)
-        keyInput.hint = "sk-..."
-        keyInput.setText(settings.apiKey)
+        keyInput.hint = if (hasKey) "已保存，粘贴新 Key 可替换" else "sk-...（只存本机）"
+        keyInput.setText("")
         keyInput.setSingleLine(true)
         keyInput.setTextColor(C_TEXT)
         keyInput.setHintTextColor(C_TEXT_FAINT)
         keyInput.textSize = 14f
         keyInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
         keyInput.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
-        deepSeekBox.addView(keyInput, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dpF(6) })
+        // 输入时也打码，避免旁人 / 录屏看到
+        keyInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        keyInput.typeface = Typeface.MONOSPACE
+        keyRow.addView(keyInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val deleteKey = actionButton("删除", primary = false, compact = true) {}
+        deleteKey.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("删除 API Key")
+                .setMessage("删除后 DeepSeek 模式将不可用，直到重新填入新的 Key。确定删除吗？")
+                .setPositiveButton("删除") { _, _ ->
+                    settings.apiKey = ""
+                    deepSeek.clearHistory()
+                    keyInput.setText("")
+                    keyInput.hint = "sk-...（只存本机）"
+                    deleteKey.isEnabled = false
+                    deleteKey.alpha = 0.45f
+                    setStatus("已删除本机保存的 API Key", C_OK)
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+        deleteKey.isEnabled = hasKey
+        deleteKey.alpha = if (hasKey) 1f else 0.45f
+        val deleteParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        deleteParams.marginStart = dpF(8)
+        keyRow.addView(deleteKey, deleteParams)
+
+        // 已保存 Key 的掩码（如 sk-d5f5c****cfe1）
+        keyMaskView = text(
+            if (hasKey) "当前：${maskKey(settings.apiKey)}" else "当前：未设置",
+            12f, if (hasKey) C_TEXT_FAINT else C_WARN
+        )
+        keyMaskView.setPadding(dpF(2), dpF(6), 0, 0)
+        deepSeekBox.addView(keyMaskView)
 
         val testRow = LinearLayout(this)
         testRow.orientation = LinearLayout.HORIZONTAL
@@ -1565,7 +1660,8 @@ class MainActivity : Activity() {
         ).apply { topMargin = dpF(8) })
         val testButton = actionButton("测试连接", primary = false, compact = true) {}
         testButton.setOnClickListener {
-            settings.apiKey = keyInput.text.toString()
+            val pasted = keyInput.text.toString().trim()
+            if (pasted.isNotEmpty()) settings.apiKey = pasted
             settings.model = selectedModel
             testButton.text = "测试中……"
             testButton.isEnabled = false
@@ -1670,7 +1766,8 @@ class MainActivity : Activity() {
                     session.dropPendingTasks()
                     renderTranscript()
                 }
-                settings.apiKey = keyInput.text.toString()
+                val pasted = keyInput.text.toString().trim()
+                if (pasted.isNotEmpty()) settings.apiKey = pasted
                 settings.model = selectedModel
                 settings.mode = chosen
                 applyModeToUi()
@@ -1685,6 +1782,12 @@ class MainActivity : Activity() {
                 dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
                 dlg.show()
             }
+    }
+
+    /** Key 掩码：只露前 8 位和后 4 位，中间用 **** 盖住。 */
+    private fun maskKey(key: String): String {
+        if (key.length <= 12) return "****"
+        return key.take(8) + "****" + key.takeLast(4)
     }
 
     /** 查询并显示 DeepSeek 账户余额。 */
