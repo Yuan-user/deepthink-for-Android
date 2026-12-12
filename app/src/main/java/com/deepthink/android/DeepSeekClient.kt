@@ -34,18 +34,21 @@ class DeepSeekClient(private val settings: AppSettings) {
 
     private val main = Handler(Looper.getMainLooper())
 
-    /** 发了哪些请求，用于拼接多轮上下文 */
-    private val history = mutableListOf<Pair<String, String>>()
-
+    /** 上下文改由会话记录提供；这里保留一个无操作的清理入口，供删除 Key 时调用。 */
     fun clearHistory() {
-        history.clear()
+        // 会话记录里的历史不会因为换 Key 而删除，这里无需额外处理
     }
 
     /**
      * 向 DeepSeek 提问。
      * [onSuccess] / [onError] 都在主线程回调。
      */
-    fun ask(question: String, onSuccess: (DeepSeekReply) -> Unit, onError: (String) -> Unit) {
+    fun ask(
+        question: String,
+        historyPairs: List<Pair<String, String>>,
+        onSuccess: (DeepSeekReply) -> Unit,
+        onError: (String) -> Unit,
+    ) {
         val key = settings.apiKey
         if (key.isBlank()) {
             onError("还没填 API Key：去「思考方式」里填一下 DeepSeek 的 Key")
@@ -56,9 +59,8 @@ class DeepSeekClient(private val settings: AppSettings) {
         Thread {
             val started = System.nanoTime()
             try {
-                val reply = post(key, model, depth, question)
+                val reply = post(key, model, depth, question, historyPairs)
                 val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
-                history.add(question to reply.content)
                 main.post { onSuccess(reply.copy(elapsedSeconds = elapsed)) }
             } catch (e: Exception) {
                 val message = when (e) {
@@ -129,7 +131,7 @@ class DeepSeekClient(private val settings: AppSettings) {
         }
         Thread {
             try {
-                post(key, settings.model, ThinkingDepth.NONE, "你好", maxTokens = 8)
+                post(key, settings.model, ThinkingDepth.NONE, "你好", emptyList(), maxTokens = 8)
                 main.post { onResult(true, "连接成功：${settings.model} 可用") }
             } catch (e: Exception) {
                 val message = when (e) {
@@ -148,11 +150,12 @@ class DeepSeekClient(private val settings: AppSettings) {
         model: String,
         depth: String,
         question: String,
+        historyPairs: List<Pair<String, String>> = emptyList(),
         maxTokens: Int? = null,
     ): DeepSeekReply {
         val messages = JSONArray()
-        // 带上最近几轮上下文（最多 6 轮）
-        for ((q, a) in history.takeLast(6)) {
+        // 上下文由调用方从会话记录里取出，保证 App 重启 / 切模式后仍然连续
+        for ((q, a) in historyPairs.takeLast(6)) {
             messages.put(JSONObject().put("role", "user").put("content", q))
             messages.put(JSONObject().put("role", "assistant").put("content", a))
         }

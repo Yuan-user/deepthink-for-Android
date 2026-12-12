@@ -1153,12 +1153,40 @@ class MainActivity : Activity() {
         refreshStatus()
         // 模拟一点「思考时间」，并明确标注这是公益版
         val seconds = 1.2 + (question.length % 7) * 0.3
-        session.addAiReply("（deepseek 公益版）" + PublicMode.nextLine(), seconds)
+        session.addAiReply(
+            "（deepseek 公益版）" + PublicMode.nextLine(),
+            seconds,
+            source = ThinkingMode.PUBLIC,
+        )
         refreshSessionCopy()
         refreshTaskCard()
         refreshStatus()
         setStatus("公益版回复：算力有限，凑合看吧", C_OK)
         session.messages.lastOrNull()?.let { startTypewriter(it) }
+    }
+
+    /**
+     * 从会话记录里取出之前的问答对作为上下文。
+     * 只取「AI 回复」之前那条用户提问，这样 App 重启后上下文也不会丢。
+     */
+    private fun aiHistoryPairs(): List<Pair<String, String>> {
+        val pairs = mutableListOf<Pair<String, String>>()
+        var pendingQuestion: String? = null
+        for (message in session.messages) {
+            when (message.role) {
+                ROLE_USER -> pendingQuestion = message.text
+                ROLE_REPLY -> {
+                    // 只有 DeepSeek 的真回答进入上下文；deepthink 自己写的答案和公益版话术不算
+                    val q = pendingQuestion
+                    if (q != null && message.source == ThinkingMode.DEEPSEEK) {
+                        pairs.add(q to message.text.substringAfter('\n', ""))
+                    }
+                    pendingQuestion = null
+                }
+                else -> Unit  // 系统提示不打断配对
+            }
+        }
+        return pairs
     }
 
     /** DeepSeek 模式：把问题发给 API，收到后以「已深度思考X秒：」回复写回会话。 */
@@ -1188,6 +1216,7 @@ class MainActivity : Activity() {
         setStatus("正在等 DeepSeek 回复……", C_TEXT_DIM)
         deepSeek.ask(
             question,
+            aiHistoryPairs(),
             onSuccess = { reply ->
                 waitingReply = false
                 // DeepSeek 的回答直接进会话（不走 submit_answer，避免和任务规则混淆）

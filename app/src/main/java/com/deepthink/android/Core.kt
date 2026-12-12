@@ -23,7 +23,7 @@ import java.util.UUID
 const val APP_NAME = "deepthink"
 const val APP_SUBTITLE = "deepthink"
 const val APP_TITLE = "$APP_NAME · $APP_SUBTITLE"
-const val VERSION = "1.3.2"
+const val VERSION = "1.3.3"
 
 /** 消息角色 */
 const val ROLE_USER = "user"     // 用户提出的问题
@@ -79,6 +79,8 @@ data class Message(
     val seconds: Double? = null,
     /** DeepSeek 的思考链（仅 AI 回复有，可展开查看） */
     val reasoning: String? = null,
+    /** 回复来源：deepthink 自己作答 / DeepSeek / 公益版；用于判断哪些能作为上下文 */
+    val source: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("role", role)
@@ -86,6 +88,7 @@ data class Message(
         put("ts", ts)
         seconds?.let { put("seconds", it) }
         reasoning?.let { put("reasoning", it) }
+        source?.let { put("source", it) }
     }
 
     companion object {
@@ -95,6 +98,7 @@ data class Message(
             ts = data.optString("ts", nowIso()),
             seconds = if (data.has("seconds") && !data.isNull("seconds")) data.optDouble("seconds") else null,
             reasoning = if (data.has("reasoning") && !data.isNull("reasoning")) data.optString("reasoning") else null,
+            source = if (data.has("source") && !data.isNull("source")) data.optString("source") else null,
         )
     }
 }
@@ -303,13 +307,19 @@ class Session(
      * DeepSeek 模式的回答：不经过任务规则（那是 deepthink 模式的「必须自己作答」），
      * 直接用同样的「已深度思考X秒：」格式写回会话。
      */
-    fun addAiReply(content: String, elapsedSeconds: Double, reasoning: String? = null) {
+    fun addAiReply(
+        content: String,
+        elapsedSeconds: Double,
+        reasoning: String? = null,
+        source: String = ThinkingMode.DEEPSEEK,
+    ) {
         messages.add(
             Message(
                 role = ROLE_REPLY,
                 text = buildReply(elapsedSeconds, content),
                 seconds = elapsedSeconds,
                 reasoning = reasoning?.trim()?.ifEmpty { null },
+                source = source,
             )
         )
         save()
