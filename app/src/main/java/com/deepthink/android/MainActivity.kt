@@ -51,24 +51,35 @@ import android.widget.Toast
 import java.io.File
 import java.util.Locale
 
-private const val C_BG_APP = 0xFF0B0D12.toInt()
-private const val C_BG_SIDEBAR = 0xFF0F1218.toInt()
-private const val C_BG_CARD = 0xFF141924.toInt()
-private const val C_BG_INPUT = 0xFF12161F.toInt()
-private const val C_BG_ELEVATED = 0xFF1B2130.toInt()
-private const val C_BORDER = 0xFF232A38.toInt()
-private const val C_ACCENT = 0xFF7C6CFF.toInt()
-private const val C_ACCENT_DEEP = 0xFF5B4BE0.toInt()
-private const val C_TEXT = 0xFFE8EBF2.toInt()
-private const val C_TEXT_DIM = 0xFF9BA3B4.toInt()
-private const val C_TEXT_FAINT = 0xFF5E6779.toInt()
-private const val C_OK = 0xFF4ADE80.toInt()
-private const val C_WARN = 0xFFFBBF24.toInt()
-private const val C_DANGER_BG = 0xFF3A1D22.toInt()
-private const val C_REPLY_BODY = 0xFFCDE9D8.toInt()
-private const val C_USER_LABEL = 0xFFBDB4FF.toInt()
-private const val C_BANNER_BG = 0xFF1A1730.toInt()
-private const val C_BANNER_FG = 0xFFC9C2FF.toInt()
+/*
+ * 全部界面配色都从当前主题读取（深色 / 浅色 / 自定义背景）。
+ * 用顶层 getter 保持原来的 C_ 名称，界面代码不需要改。
+ */
+private val theme: Palette get() = ThemeHolder.current
+
+private val C_BG_APP: Int get() = theme.bgApp
+private val C_BG_SIDEBAR: Int get() = theme.bgSidebar
+private val C_BG_CARD: Int get() = theme.bgCard
+private val C_BG_INPUT: Int get() = theme.bgInput
+private val C_BG_ELEVATED: Int get() = theme.bgElevated
+private val C_BORDER: Int get() = theme.border
+private val C_ACCENT: Int get() = theme.accent
+private val C_ACCENT_DEEP: Int get() = theme.accentDeep
+private val C_TEXT: Int get() = theme.text
+private val C_TEXT_DIM: Int get() = theme.textDim
+private val C_TEXT_FAINT: Int get() = theme.textFaint
+private val C_OK: Int get() = theme.ok
+private val C_WARN: Int get() = theme.warn
+private val C_REPLY_BODY: Int get() = theme.replyBody
+private val C_USER_LABEL: Int get() = theme.userLabel
+private val C_BANNER_BG: Int get() = theme.bannerBg
+private val C_BANNER_FG: Int get() = theme.bannerFg
+
+/** 当前生效的配色，由 MainActivity 在启动 / 改设置时更新。 */
+object ThemeHolder {
+    @Volatile
+    var current: Palette = Palettes.DARK
+}
 
 private const val PAGE_CHAT = 0
 private const val PAGE_TASK = 1
@@ -120,8 +131,14 @@ class MainActivity : Activity() {
 
     private var page = PAGE_CHAT
 
+    /** 当前字号倍率 */
+    private var textScaleFactor = 1f
+
     /** 顶栏上的思考方式入口（点开面板）。 */
     private lateinit var modeChip: TextView
+
+    /** 外观设置（主题 / 字号 / 背景） */
+    private lateinit var appearance: Appearance
 
     /** DeepSeek 客户端与设置 */
     private lateinit var settings: AppSettings
@@ -165,6 +182,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        appearance = Appearance(this)
+        applyAppearance()
         settings = AppSettings(this)
         deepSeek = DeepSeekClient(settings)
         session = Session(File(filesDir, "session.json"))
@@ -219,6 +238,44 @@ class MainActivity : Activity() {
             return
         }
         super.onBackPressed()
+    }
+
+    // ------------------------------------------------------------ 外观
+
+    /** 按当前设置解析配色，并同步状态栏 / 导航栏。 */
+    private fun applyAppearance() {
+        val systemDark = (resources.configuration.uiMode and
+                android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        ThemeHolder.current = Palettes.resolve(appearance.themeMode, systemDark, appearance.customBackground)
+        textScaleFactor = TextScale.factor(appearance.textScale)
+        applySystemBars()
+    }
+
+    /** 状态栏 / 导航栏跟随主题。 */
+    private fun applySystemBars() {
+        val dark = ThemeHolder.current.isDark
+        window.statusBarColor = C_BG_APP
+        window.navigationBarColor = C_BG_SIDEBAR
+        val flags = window.decorView.systemUiVisibility
+        val lightFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                (if (android.os.Build.VERSION.SDK_INT >= 27) View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
+        window.decorView.systemUiVisibility = if (dark) {
+            flags and lightFlags.inv()
+        } else {
+            flags or lightFlags
+        }
+    }
+
+    /** 外观设置改完后重建界面，让所有颜色 / 字号立即生效。 */
+    private fun rebuildForAppearance() {
+        applyAppearance()
+        setContentView(android.view.View(this))
+        buildUi()
+        showPage(page)
+        refreshAll()
+        updateNav()
+        applyModeToUi()
     }
 
     // ------------------------------------------------------------ 构建界面
@@ -602,7 +659,7 @@ class MainActivity : Activity() {
     ): TextView {
         val view = TextView(this)
         view.text = value
-        view.textSize = sizeSp
+        view.textSize = sizeSp * textScaleFactor
         view.setTextColor(color)
         view.typeface = when {
             mono && bold -> Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
@@ -662,10 +719,35 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------ 页面切换
 
     private fun showPage(target: Int) {
+        val switching = target != page
         // 没有任务时也可以进任务页，界面会提示为空
         page = target
-        chatPage.visibility = if (page == PAGE_CHAT) View.VISIBLE else View.GONE
-        taskPage.visibility = if (page == PAGE_TASK) View.VISIBLE else View.GONE
+        val incoming = if (page == PAGE_CHAT) chatPage else taskPage
+        val outgoing = if (page == PAGE_CHAT) taskPage else chatPage
+
+        if (switching) {
+            // 过渡动画：新页淡入 + 轻微右移，旧页淡出
+            val distance = dp(this, 16f).toFloat()
+            incoming.visibility = View.VISIBLE
+            incoming.alpha = 0f
+            incoming.translationX = distance
+            incoming.animate().alpha(1f).translationX(0f).setDuration(160L).start()
+
+            outgoing.animate().alpha(0f).translationX(-distance).setDuration(120L)
+                .withEndAction {
+                    outgoing.visibility = View.GONE
+                    outgoing.alpha = 1f
+                    outgoing.translationX = 0f
+                }
+                .start()
+        } else {
+            incoming.visibility = View.VISIBLE
+            incoming.alpha = 1f
+            outgoing.visibility = View.GONE
+            outgoing.alpha = 1f
+            outgoing.translationX = 0f
+        }
+
         if (page == PAGE_TASK) hideKeyboard()
         updateNav()
         refreshAll()
@@ -1356,6 +1438,7 @@ class MainActivity : Activity() {
 
     private fun showMenu() {
         val items = arrayOf(
+            "外观",
             "思考方式",
             "导出记录（Markdown）",
             "修改提示语",
@@ -1366,10 +1449,11 @@ class MainActivity : Activity() {
             .setTitle(APP_TITLE)
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showModePicker()
-                    1 -> exportTranscript()
-                    2 -> editHoldPrompt()
-                    3 -> confirmClear()
+                    0 -> showAppearancePicker()
+                    1 -> showModePicker()
+                    2 -> exportTranscript()
+                    3 -> editHoldPrompt()
+                    4 -> confirmClear()
                     else -> showAbout()
                 }
             }
@@ -1517,6 +1601,193 @@ class MainActivity : Activity() {
         target.post {
             imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)
         }
+    }
+
+    // ------------------------------------------------------------ 外观面板
+
+    /** 「外观」面板：深色 / 浅色 / 跟随系统、文字大小、背景色。 */
+    private fun showAppearancePicker() {
+        val density = resources.displayMetrics.density
+        val dpF = { v: Int -> (v * density).toInt() }
+
+        val content = LinearLayout(this)
+        content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dpF(20), dpF(8), dpF(20), dpF(8))
+
+        content.addView(text("外观", 18f, C_TEXT, bold = true))
+
+        // 主题
+        content.addView(sectionLabel("主题", dpF(16)))
+        val themeRow = LinearLayout(this)
+        themeRow.orientation = LinearLayout.HORIZONTAL
+        themeRow.background = rounded(C_BG_INPUT, 12f, C_BORDER)
+        themeRow.setPadding(dpF(4), dpF(4), dpF(4), dpF(4))
+        content.addView(themeRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+
+        var pendingTheme = appearance.themeMode
+        val themeViews = mutableListOf<Pair<TextView, String>>()
+        for (mode in listOf(ThemeMode.SYSTEM, ThemeMode.DARK, ThemeMode.LIGHT)) {
+            val v = TextView(this)
+            v.text = ThemeMode.label(mode)
+            v.textSize = 13f * textScaleFactor
+            v.gravity = Gravity.CENTER
+            v.setPadding(0, dpF(9), 0, dpF(9))
+            v.isClickable = true
+            themeRow.addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            themeViews.add(v to mode)
+        }
+
+        // 文字大小
+        content.addView(sectionLabel("文字大小", dpF(16)))
+        val scaleRow = LinearLayout(this)
+        scaleRow.orientation = LinearLayout.HORIZONTAL
+        scaleRow.background = rounded(C_BG_INPUT, 12f, C_BORDER)
+        scaleRow.setPadding(dpF(4), dpF(4), dpF(4), dpF(4))
+        content.addView(scaleRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+
+        var pendingScale = appearance.textScale
+        val scaleViews = mutableListOf<Pair<TextView, String>>()
+        for (scale in listOf(TextScale.SMALL, TextScale.NORMAL, TextScale.LARGE, TextScale.XLARGE)) {
+            val v = TextView(this)
+            v.text = TextScale.label(scale)
+            v.textSize = 13f * textScaleFactor
+            v.gravity = Gravity.CENTER
+            v.setPadding(0, dpF(9), 0, dpF(9))
+            v.isClickable = true
+            scaleRow.addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            scaleViews.add(v to scale)
+        }
+
+        // 背景色
+        content.addView(sectionLabel("背景色", dpF(16)))
+        val bgNote = text("选一个预设，或点「自定义」输入色值（如 1A1B2E）", 12f, C_TEXT_FAINT)
+        bgNote.setPadding(dpF(2), dpF(4), 0, 0)
+        content.addView(bgNote)
+
+        var pendingBg = appearance.customBackground
+        val presets = Palettes.DARK_BG_PRESETS + Palettes.LIGHT_BG_PRESETS
+        val swatchRows = LinearLayout(this)
+        swatchRows.orientation = LinearLayout.HORIZONTAL
+        content.addView(swatchRows, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(8) })
+        val swatches = mutableListOf<Pair<TextView, String>>()
+        for (hex in presets) {
+            val chip = TextView(this)
+            chip.text = ""
+            chip.setBackgroundColor(Color.parseColor("#$hex"))
+            chip.isClickable = true
+            val lp = LinearLayout.LayoutParams(dpF(30), dpF(30))
+            lp.marginEnd = dpF(8)
+            swatchRows.addView(chip, lp)
+            swatches.add(chip to hex)
+        }
+
+        fun paintTheme() {
+            for ((v, mode) in themeViews) {
+                val on = mode == pendingTheme
+                v.setTextColor(if (on) Color.WHITE else C_TEXT_DIM)
+                v.background = if (on) rounded(C_ACCENT, 9f, null) else null
+            }
+        }
+        fun paintScale() {
+            for ((v, scale) in scaleViews) {
+                val on = scale == pendingScale
+                v.setTextColor(if (on) Color.WHITE else C_TEXT_DIM)
+                v.background = if (on) rounded(C_ACCENT, 9f, null) else null
+            }
+        }
+        fun paintSwatches() {
+            for ((chip, hex) in swatches) {
+                val on = hex.equals(pendingBg, ignoreCase = true)
+                chip.background = if (on) {
+                    rounded(Color.parseColor("#$hex"), 10f, C_ACCENT).apply {
+                        setStroke(dpF(3), C_ACCENT)
+                    }
+                } else {
+                    rounded(Color.parseColor("#$hex"), 10f, C_BORDER)
+                }
+            }
+        }
+
+        val customRow = LinearLayout(this)
+        customRow.orientation = LinearLayout.HORIZONTAL
+        customRow.gravity = Gravity.CENTER_VERTICAL
+        content.addView(customRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(10) })
+        val bgInput = EditText(this)
+        bgInput.hint = "RRGGBB，留空用主题默认"
+        bgInput.setText(appearance.customBackground)
+        bgInput.setSingleLine(true)
+        bgInput.textSize = 13f * textScaleFactor
+        bgInput.setTextColor(C_TEXT)
+        bgInput.setHintTextColor(C_TEXT_FAINT)
+        bgInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        bgInput.setPadding(dpF(12), dpF(8), dpF(12), dpF(8))
+        customRow.addView(bgInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val clearBg = actionButton("恢复默认", primary = false, compact = true) {
+            pendingBg = ""
+            bgInput.setText("")
+            paintSwatches()
+        }
+        val clearLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        clearLp.marginStart = dpF(8)
+        customRow.addView(clearBg, clearLp)
+
+        for ((v, mode) in themeViews) {
+            v.setOnClickListener { pendingTheme = mode; paintTheme() }
+        }
+        for ((v, scale) in scaleViews) {
+            v.setOnClickListener { pendingScale = scale; paintScale() }
+        }
+        for ((chip, hex) in swatches) {
+            chip.setOnClickListener {
+                pendingBg = hex
+                bgInput.setText(hex)
+                paintSwatches()
+            }
+        }
+
+        paintTheme()
+        paintScale()
+        paintSwatches()
+
+        AlertDialog.Builder(this)
+            .setView(content)
+            .setPositiveButton("保存") { _, _ ->
+                val typed = bgInput.text.toString().trim().removePrefix("#").uppercase()
+                if (typed.isNotEmpty() && typed.length != 6) {
+                    Toast.makeText(this, "背景色要 6 位十六进制，比如 1A1B2E", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                val themeChanged = pendingTheme != appearance.themeMode
+                val scaleChanged = pendingScale != appearance.textScale
+                val bgChanged = typed != appearance.customBackground
+                appearance.themeMode = pendingTheme
+                appearance.textScale = pendingScale
+                appearance.customBackground = typed
+                if (themeChanged || scaleChanged || bgChanged) {
+                    rebuildForAppearance()
+                    setStatus("外观已更新", C_OK)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .create()
+            .also { it.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE) }
+            .show()
+    }
+
+    private fun sectionLabel(title: String, topMargin: Int): TextView {
+        val v = text(title, 13f, C_TEXT_DIM)
+        v.setPadding(0, topMargin, 0, 0)
+        return v
     }
 
     // ------------------------------------------------------------ 思考方式面板
