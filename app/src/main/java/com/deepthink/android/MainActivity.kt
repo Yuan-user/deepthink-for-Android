@@ -148,6 +148,9 @@ class MainActivity : Activity() {
     private lateinit var settings: AppSettings
     private lateinit var deepSeek: DeepSeekClient
 
+    /** 自定义渠道（Agent）客户端 */
+    private lateinit var channel: ChannelClient
+
     /** DeepSeek 模式下正在等待回复 */
     private var waitingReply = false
 
@@ -196,6 +199,7 @@ class MainActivity : Activity() {
         applyAppearance()
         settings = AppSettings(this)
         deepSeek = DeepSeekClient(settings)
+        channel = ChannelClient(settings)
         session = Session(File(filesDir, "session.json"))
         session.onHoldPromptChanged = { refreshSessionCopy() }
         session.load()
@@ -403,6 +407,9 @@ class MainActivity : Activity() {
         chip.setPadding(dp(this, 12f), dp(this, 7f), dp(this, 12f), dp(this, 7f))
         chip.isClickable = true
         chip.isFocusable = true
+        chip.setSingleLine(true)
+        chip.ellipsize = TextUtils.TruncateAt.END
+        chip.maxWidth = dp(this, 140f)
         chip.setOnClickListener { showModePicker() }
         modeChip = chip
         val chipParams = LinearLayout.LayoutParams(
@@ -845,7 +852,7 @@ class MainActivity : Activity() {
         updateNav()
     }
 
-    /** 「必须先完成任务」只约束 deepthink 模式；AI 模式（DeepSeek / 公益版）不受影响。 */
+    /** 「必须先完成任务」只约束 deepthink 模式；AI 模式（DeepSeek / 公益版 / 自定义渠道）不受影响。 */
     private fun isSelfMode(): Boolean = settings.mode == ThinkingMode.SELF
 
     private fun refreshSessionCopy() {
@@ -862,12 +869,17 @@ class MainActivity : Activity() {
             questionHint.text = when (settings.mode) {
                 ThinkingMode.DEEPSEEK -> "DeepSeek 会直接回答（消耗余额）"
                 ThinkingMode.PUBLIC -> "公益版：不联网，用预设话术回复"
+                ThinkingMode.CUSTOM -> "${customAgentName()}：自定义渠道直接回答"
                 else -> "提问后需要先完成思考任务"
             }
             questionHint.setTextColor(C_TEXT_FAINT)
             questionInput.isEnabled = true
             if (waitingReply) {
-                questionHint.text = "等待回复中 · 可继续输入排队，或点「停止」中断"
+                questionHint.text = if (settings.mode == ThinkingMode.CUSTOM) {
+                    "等待 ${customAgentName()} 回复中 · 可继续输入排队，或点「停止」中断"
+                } else {
+                    "等待回复中 · 可继续输入排队，或点「停止」中断"
+                }
                 sendQuestionButton.text = "停止"
             } else {
                 sendQuestionButton.text = "发送"
@@ -975,7 +987,8 @@ class MainActivity : Activity() {
                         addReasoningBlock(transcript, reasoning, message.ts)
                     }
 
-                    val stamp = text("deepthink · ${clockOfIso(message.ts)}", 12f, C_TEXT_FAINT)
+                    val speaker = if (message.source == ThinkingMode.CUSTOM) customAgentName() else "deepthink"
+                    val stamp = text("$speaker · ${clockOfIso(message.ts)}", 12f, C_TEXT_FAINT)
                     val stampLp = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                     )
@@ -1219,7 +1232,7 @@ class MainActivity : Activity() {
         statusLabel.text = if (isSelfMode()) {
             session.statusText()
         } else if (waitingReply) {
-            "正在等 DeepSeek 回复……" +
+            (if (settings.mode == ThinkingMode.CUSTOM) "正在等 ${customAgentName()} 回复……" else "正在等 DeepSeek 回复……") +
                     if (questionQueue.isNotEmpty()) " · 队列 ${questionQueue.size}/$MAX_QUEUE" else ""
         } else {
             "AI 模式 · 直接回答 · 任务队列 ${
@@ -1276,7 +1289,7 @@ class MainActivity : Activity() {
     }
 
     private fun onSendButtonTap() {
-        if (waitingReply && settings.mode == ThinkingMode.DEEPSEEK) {
+        if (waitingReply && (settings.mode == ThinkingMode.DEEPSEEK || settings.mode == ThinkingMode.CUSTOM)) {
             // 输入框为空时按「停止」才中断；有内容则发出去排队
             if (questionInput.text.toString().trim().isEmpty()) {
                 stopCurrentReply()
@@ -1333,6 +1346,10 @@ class MainActivity : Activity() {
             submitToPublic(text)
             return
         }
+        if (settings.mode == ThinkingMode.CUSTOM) {
+            submitToChannel(text)
+            return
+        }
         try {
             session.submitQuestion(text)
         } catch (e: Exception) {
@@ -1375,6 +1392,62 @@ class MainActivity : Activity() {
         session.messages.lastOrNull()?.let { startTypewriter(it) }
     }
 
+    /** 自定义渠道（Agent）的显示名，没填就用默认名。 */
+    private fun customAgentName(): String =
+        settings.channelName.ifBlank { PublicMode.CUSTOM_AGENT_NAME }
+
+    /** 自定义渠道（Agent）：把问题发给用户自己的接口，收到后以「已深度思考X秒：」回复写回会话。 */
+    private fun submitToChannel(question: String) {
+        if (waitingReply) {
+            enqueueQuestion(question)
+            return
+        }
+        if (!settings.channelReady) {
+            setStatus("还没填好自定义渠道，去「思考方式」里配一下", C_WARN)
+            showChannelConfig()
+            return
+        }
+        waitingReply = true
+        inFlightQuestion = question
+        questionInput.setText("")
+        cancelInlineQuestion(clear = false)
+        try {
+            session.submitAiQuestion(question)
+        } catch (e: Exception) {
+            waitingReply = false
+            setStatus(e.message ?: "提问失败", C_WARN)
+            return
+        }
+        renderTranscript()
+        refreshSessionCopy()
+        refreshStatus()
+        setStatus("正在等 ${customAgentName()} 回复……", C_TEXT_DIM)
+        channel.ask(
+            question,
+            aiHistoryPairs(),
+            onSuccess = { reply ->
+                waitingReply = false
+                inFlightQuestion = null
+                session.addAiReply(reply.content, reply.elapsedSeconds, reply.reasoning, source = ThinkingMode.CUSTOM, usage = reply.usage)
+                refreshSessionCopy()
+                refreshTaskCard()
+                refreshStatus()
+                setStatus("${customAgentName()} 已回复（用时 ${formatSeconds(reply.elapsedSeconds)} 秒）", C_OK)
+                session.messages.lastOrNull()?.let { startTypewriter(it) }
+                pumpQueue()
+            },
+            onError = { message ->
+                waitingReply = false
+                inFlightQuestion = null
+                session.addPlainReply("⚠️ $message")
+                renderTranscript()
+                refreshStatus()
+                setStatus(message, C_WARN)
+                pumpQueue()
+            },
+        )
+    }
+
     /**
      * 从会话记录里取出之前的问答对作为上下文。
      * 只取「AI 回复」之前那条用户提问，这样 App 重启后上下文也不会丢。
@@ -1388,7 +1461,7 @@ class MainActivity : Activity() {
                 ROLE_REPLY -> {
                     // 只有 DeepSeek 的真回答进入上下文；deepthink 自己写的答案和公益版话术不算
                     val q = pendingQuestion
-                    if (q != null && message.source == ThinkingMode.DEEPSEEK) {
+                    if (q != null && (message.source == ThinkingMode.DEEPSEEK || message.source == ThinkingMode.CUSTOM)) {
                         pairs.add(q to message.text.substringAfter('\n', ""))
                     }
                     pendingQuestion = null
@@ -1477,7 +1550,10 @@ class MainActivity : Activity() {
     /** 当前回复结束后，自动发送队列里的下一条。 */
     private fun pumpQueue() {
         val next = questionQueue.removeFirstOrNull() ?: return
-        submitToDeepSeek(next)
+        when (settings.mode) {
+            ThinkingMode.CUSTOM -> submitToChannel(next)
+            else -> submitToDeepSeek(next)
+        }
     }
 
     /** 撤回队列里的某条（点排队标记时调用）。 */
@@ -1493,10 +1569,17 @@ class MainActivity : Activity() {
     private fun stopCurrentReply() {
         if (!waitingReply) return
         deepSeek.cancel()
+        channel.cancel()
         waitingReply = false
         val q = inFlightQuestion
         inFlightQuestion = null
-        if (q != null) session.markCancelled(q)
+        if (q != null) {
+            if (settings.mode == ThinkingMode.CUSTOM) {
+                session.markCancelled(q, source = ThinkingMode.CUSTOM)
+            } else {
+                session.markCancelled(q)
+            }
+        }
         renderTranscript()
         refreshSessionCopy()
         refreshTaskCard()
@@ -1620,6 +1703,7 @@ class MainActivity : Activity() {
         val items = arrayOf(
             "外观（主题 / 字号 / 背景图）",
             "思考方式（deepthink / DeepSeek）",
+            "自定义 Agent（渠道配置）",
             "修改提示语",
         )
         AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
@@ -1628,6 +1712,7 @@ class MainActivity : Activity() {
                 when (which) {
                     0 -> showAppearancePicker()
                     1 -> showModePicker()
+                    2 -> showChannelConfig()
                     else -> editHoldPrompt()
                 }
             }
@@ -1882,7 +1967,8 @@ class MainActivity : Activity() {
         fun startMusic() {
             try {
                 // raw 复制成缓存文件再播放，避免打开的文件句柄失效
-                val f = java.io.File(cacheDir, "egg_music.m4a")
+                // 文件名带版本：换了彩蛋音乐后旧缓存不会继续生效
+                val f = java.io.File(cacheDir, "egg_music_v181.m4a")
                 if (!f.exists() || f.length() == 0L) {
                     resources.openRawResource(R.raw.egg_music).use { input ->
                         f.outputStream().use { out -> input.copyTo(out) }
@@ -1893,7 +1979,7 @@ class MainActivity : Activity() {
                 player.isLooping = true
                 player.prepare()
                 player.start()
-                songLabel.text = "♪ China-O · 徐梦圆"
+                songLabel.text = "♪ China-E · 徐梦圆"
                 totalTime.text = formatTime(player.duration / 1000)
             } catch (e: Exception) {
                 songLabel.text = "♪ 音乐加载失败"
@@ -2281,6 +2367,244 @@ class MainActivity : Activity() {
         return v
     }
 
+    // ------------------------------------------------------------ 自定义渠道配置
+
+    /** 自定义 Agent（渠道）配置页：名称 / 协议 / Base URL / API Key / 请求头 / 模型。 */
+    private fun showChannelConfig() {
+        val density = resources.displayMetrics.density
+        val dpF = { v: Int -> (v * density).toInt() }
+
+        val scroll = ScrollView(this)
+        val content = LinearLayout(this)
+        content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dpF(20), dpF(8), dpF(20), dpF(8))
+        scroll.addView(content)
+
+        content.addView(text("添加渠道", 20f, C_TEXT, bold = true))
+        content.addView(text("自定义 Agent：填你自己的兼容接口，问题会直接发给它", 12f, C_TEXT_FAINT).apply {
+            setPadding(dpF(2), dpF(6), dpF(2), dpF(4))
+        })
+
+        // 名称
+        content.addView(text("名称", 13f, C_TEXT_DIM).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpF(14) }
+        })
+        val nameInput = EditText(this)
+        nameInput.hint = "比如：我的网关"
+        nameInput.setText(settings.channelName)
+        nameInput.setSingleLine(true)
+        nameInput.setTextColor(C_TEXT)
+        nameInput.setHintTextColor(C_TEXT_FAINT)
+        nameInput.textSize = 14f
+        nameInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        nameInput.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
+        content.addView(nameInput, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+
+        // 协议
+        content.addView(text("兼容协议", 13f, C_TEXT_DIM).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpF(14) }
+        })
+        val protoRow = LinearLayout(this)
+        protoRow.orientation = LinearLayout.HORIZONTAL
+        protoRow.background = rounded(C_BG_INPUT, 12f, C_BORDER)
+        protoRow.setPadding(dpF(4), dpF(4), dpF(4), dpF(4))
+        content.addView(protoRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+        var pendingProtocol = settings.channelProtocol
+        val protoViews = mutableListOf<Pair<TextView, String>>()
+        for (proto in listOf(ChannelProtocol.OPENAI, ChannelProtocol.ANTHROPIC, ChannelProtocol.RESPONSES)) {
+            val v = TextView(this)
+            v.text = ChannelProtocol.label(proto)
+            v.textSize = 13f
+            v.gravity = Gravity.CENTER
+            v.setPadding(0, dpF(9), 0, dpF(9))
+            v.isClickable = true
+            protoRow.addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            protoViews.add(v to proto)
+        }
+        fun paintProto() {
+            for ((v, proto) in protoViews) {
+                val on = proto == pendingProtocol
+                v.setTextColor(if (on) Color.WHITE else C_TEXT_DIM)
+                v.background = if (on) rounded(C_ACCENT, 9f, null) else null
+            }
+        }
+        for ((v, proto) in protoViews) {
+            v.setOnClickListener {
+                pendingProtocol = proto
+                paintProto()
+            }
+        }
+        paintProto()
+
+        // Base URL
+        content.addView(text("Base URL", 13f, C_TEXT_DIM).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpF(14) }
+        })
+        val urlInput = EditText(this)
+        urlInput.hint = "https://api.example.com/v1"
+        urlInput.setText(settings.channelBaseUrl)
+        urlInput.setSingleLine(true)
+        urlInput.setTextColor(C_TEXT)
+        urlInput.setHintTextColor(C_TEXT_FAINT)
+        urlInput.textSize = 14f
+        urlInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        urlInput.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
+        content.addView(urlInput, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+
+        // API Key
+        val keyTitleRow = LinearLayout(this)
+        keyTitleRow.orientation = LinearLayout.HORIZONTAL
+        keyTitleRow.gravity = Gravity.CENTER_VERTICAL
+        content.addView(keyTitleRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(14) })
+        keyTitleRow.addView(text("API Key", 13f, C_TEXT_DIM), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val pasteKey = text("粘贴", 13f, C_ACCENT, bold = true)
+        pasteKey.setPadding(dpF(8), 0, 0, 0)
+        pasteKey.isClickable = true
+        keyTitleRow.addView(pasteKey)
+
+        val keyRow = LinearLayout(this)
+        keyRow.orientation = LinearLayout.HORIZONTAL
+        keyRow.gravity = Gravity.CENTER_VERTICAL
+        content.addView(keyRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+        val keyInput = EditText(this)
+        keyInput.hint = "sk-..."
+        keyInput.setText(settings.channelApiKey)
+        keyInput.setSingleLine(true)
+        keyInput.setTextColor(C_TEXT)
+        keyInput.setHintTextColor(C_TEXT_FAINT)
+        keyInput.textSize = 14f
+        keyInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        keyInput.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
+        keyInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        keyInput.typeface = Typeface.MONOSPACE
+        keyRow.addView(keyInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        pasteKey.setOnClickListener {
+            val clip = (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+            val value = clip.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+            if (!value.isNullOrBlank()) keyInput.setText(value)
+        }
+        val eye = TextView(this)
+        eye.text = "👁"
+        eye.textSize = 16f
+        eye.gravity = Gravity.CENTER
+        eye.setPadding(dpF(10), dpF(10), dpF(4), dpF(10))
+        eye.isClickable = true
+        var keyVisible = false
+        eye.setOnClickListener {
+            keyVisible = !keyVisible
+            keyInput.inputType = if (keyVisible) {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            } else {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+            keyInput.typeface = if (keyVisible) Typeface.DEFAULT else Typeface.MONOSPACE
+        }
+        keyRow.addView(eye)
+
+        // 请求头（可选）
+        content.addView(text("请求头（可选）", 13f, C_TEXT_DIM).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpF(14) }
+        })
+        val headersInput = EditText(this)
+        headersInput.hint = "每行一个请求头，例如：X-Title: deepthink"
+        headersInput.setText(settings.channelHeaders)
+        headersInput.setTextColor(C_TEXT)
+        headersInput.setHintTextColor(C_TEXT_FAINT)
+        headersInput.textSize = 13.5f
+        headersInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        headersInput.minLines = 2
+        headersInput.gravity = Gravity.TOP or Gravity.START
+        headersInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        headersInput.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
+        content.addView(headersInput, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+
+        // 模型
+        content.addView(text("模型", 13f, C_TEXT_DIM).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpF(14) }
+        })
+        val fetchModels = text("☁ 获取模型", 13.5f, C_ACCENT, bold = true)
+        fetchModels.gravity = Gravity.CENTER
+        fetchModels.setPadding(0, dpF(10), 0, dpF(10))
+        fetchModels.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        fetchModels.isClickable = true
+        content.addView(fetchModels, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+        val modelInput = EditText(this)
+        modelInput.hint = "模型名，例如：gpt-4o-mini"
+        modelInput.setText(settings.channelModel)
+        modelInput.setSingleLine(true)
+        modelInput.setTextColor(C_TEXT)
+        modelInput.setHintTextColor(C_TEXT_FAINT)
+        modelInput.textSize = 14f
+        modelInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        modelInput.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
+        content.addView(modelInput, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+        fetchModels.setOnClickListener {
+            settings.channelBaseUrl = urlInput.text.toString()
+            settings.channelApiKey = keyInput.text.toString()
+            fetchModels.text = "获取中…"
+            channel.fetchModels { models, error ->
+                fetchModels.text = "☁ 获取模型"
+                if (models == null) {
+                    setStatus("获取模型失败：${error ?: "未知错误"}", C_WARN)
+                } else if (models.isEmpty()) {
+                    setStatus("接口返回了空模型列表，请手动填写模型名", C_WARN)
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("选择模型")
+                        .setItems(models.toTypedArray()) { _, which ->
+                            modelInput.setText(models[which])
+                        }
+                        .show()
+                }
+            }
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(scroll)
+            .setPositiveButton("保存") { _, _ ->
+                settings.channelName = nameInput.text.toString()
+                settings.channelProtocol = pendingProtocol
+                settings.channelBaseUrl = urlInput.text.toString()
+                settings.channelApiKey = keyInput.text.toString()
+                settings.channelHeaders = headersInput.text.toString()
+                settings.channelModel = modelInput.text.toString()
+                settings.mode = ThinkingMode.CUSTOM
+                applyModeToUi()
+                refreshAll()
+                setStatus("已保存渠道：${customAgentName()}", C_OK)
+            }
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        dialog.show()
+    }
+
     // ------------------------------------------------------------ 思考方式面板
 
     /** 打开「选择思考方式」面板（样式对齐 dsh go 的模型选择）。 */
@@ -2309,7 +2633,8 @@ class MainActivity : Activity() {
         val segSelf = TextView(this)
         val segDeepSeek = TextView(this)
         val segPublic = TextView(this)
-        for (seg in listOf(segSelf, segDeepSeek, segPublic)) {
+        val segCustom = TextView(this)
+        for (seg in listOf(segSelf, segDeepSeek, segPublic, segCustom)) {
             seg.gravity = Gravity.CENTER
             seg.textSize = 13f
             seg.typeface = Typeface.DEFAULT_BOLD
@@ -2319,7 +2644,9 @@ class MainActivity : Activity() {
         segSelf.text = "deepthink"
         segDeepSeek.text = "DeepSeek"
         segPublic.text = "公益版"
-        for (seg in listOf(segSelf, segDeepSeek, segPublic)) {
+        segCustom.text = "自定义"
+        segCustom.textSize = 13f
+        for (seg in listOf(segSelf, segDeepSeek, segPublic, segCustom)) {
             segmented.addView(seg, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
 
@@ -2358,6 +2685,31 @@ class MainActivity : Activity() {
             12f, C_TEXT_FAINT
         ))
         publicBox.visibility = View.GONE
+
+        // 自定义渠道（Agent）面板（选中时才展开）：显示当前配置 + 打开完整配置页
+        val customBox = LinearLayout(this)
+        customBox.orientation = LinearLayout.VERTICAL
+        content.addView(customBox, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(4) })
+        val customCard = LinearLayout(this)
+        customCard.orientation = LinearLayout.VERTICAL
+        customCard.background = rounded(C_BG_CARD, 12f, C_BORDER)
+        customCard.setPadding(dpF(14), dpF(12), dpF(14), dpF(12))
+        customCard.isClickable = true
+        customBox.addView(customCard)
+        customCard.addView(text("自定义 Agent（自定义渠道）", 14f, C_TEXT, bold = true))
+        val channelSummary = text(
+            if (settings.channelReady) {
+                "已配置：${settings.channelName.ifBlank { "未命名渠道" }} · ${ChannelProtocol.label(settings.channelProtocol)} · ${settings.channelModel}"
+            } else {
+                "还没配置：点这里填写名称、协议、Base URL、API Key 和模型"
+            },
+            12f, C_TEXT_FAINT
+        )
+        customCard.addView(channelSummary)
+        customCard.setOnClickListener { showChannelConfig() }
+        customBox.visibility = View.GONE
 
         var selectedModel = settings.model
 
@@ -2574,6 +2926,7 @@ class MainActivity : Activity() {
         }
 
         var pendingMode = settings.mode
+        var dlgRef: AlertDialog? = null
 
         fun applyMode(mode: String) {
             pendingMode = mode
@@ -2581,6 +2934,7 @@ class MainActivity : Activity() {
                 segSelf to ThinkingMode.SELF,
                 segDeepSeek to ThinkingMode.DEEPSEEK,
                 segPublic to ThinkingMode.PUBLIC,
+                segCustom to ThinkingMode.CUSTOM,
             )) {
                 val on = mode == value
                 seg.setTextColor(if (on) C_TEXT else C_TEXT_DIM)
@@ -2588,6 +2942,7 @@ class MainActivity : Activity() {
             }
             deepSeekBox.visibility = if (mode == ThinkingMode.DEEPSEEK) View.VISIBLE else View.GONE
             publicBox.visibility = if (mode == ThinkingMode.PUBLIC) View.VISIBLE else View.GONE
+            customBox.visibility = if (mode == ThinkingMode.CUSTOM) View.VISIBLE else View.GONE
             // 介绍文案跟随模式
             selfDesc.visibility = if (mode == ThinkingMode.SELF) View.VISIBLE else View.GONE
             publicDesc.visibility = if (mode == ThinkingMode.PUBLIC) View.VISIBLE else View.GONE
@@ -2596,6 +2951,11 @@ class MainActivity : Activity() {
         segSelf.setOnClickListener { applyMode(ThinkingMode.SELF) }
         segDeepSeek.setOnClickListener { applyMode(ThinkingMode.DEEPSEEK) }
         segPublic.setOnClickListener { applyMode(ThinkingMode.PUBLIC) }
+        segCustom.setOnClickListener {
+            applyMode(ThinkingMode.CUSTOM)
+            dlgRef?.dismiss()
+            showChannelConfig()
+        }
 
         applyMode(settings.mode)
         paintModelCards()
@@ -2606,7 +2966,7 @@ class MainActivity : Activity() {
             .setView(content)
             .setPositiveButton("保存") { _, _ ->
                 val chosen = pendingMode
-                // AI 模式下不保留「必须自己作答」的任务；顺手清掉旧版本遗留的残留任务
+                // AI 模式和自定义渠道都不保留「必须自己作答」的任务
                 if (chosen != ThinkingMode.SELF) {
                     session.dropPendingTasks()
                     renderTranscript()
@@ -2621,13 +2981,19 @@ class MainActivity : Activity() {
                 settings.mode = chosen
                 applyModeToUi()
                 setStatus(
-                    if (chosen == ThinkingMode.DEEPSEEK) "思考方式：DeepSeek" else "思考方式：deepthink",
+                    when (chosen) {
+                        ThinkingMode.DEEPSEEK -> "思考方式：DeepSeek"
+                        ThinkingMode.PUBLIC -> "思考方式：公益版"
+                        ThinkingMode.CUSTOM -> "思考方式：自定义 Agent（${customAgentName()}）"
+                        else -> "思考方式：deepthink"
+                    },
                     C_OK
                 )
             }
             .setNegativeButton("取消", null)
             .create()
             .also { dlg ->
+                dlgRef = dlg
                 dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
                 dlg.show()
             }
@@ -2670,6 +3036,7 @@ class MainActivity : Activity() {
             modeChip.text = when (mode) {
                 ThinkingMode.DEEPSEEK -> "DeepSeek ▾"
                 ThinkingMode.PUBLIC -> "公益版 ▾"
+                ThinkingMode.CUSTOM -> "${customAgentName()} ▾"
                 else -> "deepthink ▾"
             }
             modeChip.setTextColor(if (mode == ThinkingMode.SELF) C_TEXT else Color.WHITE)

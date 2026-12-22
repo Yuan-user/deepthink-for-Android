@@ -14,8 +14,8 @@ android {
         applicationId = "com.deepthink.android"
         minSdk = 24
         targetSdk = 35
-        versionCode = 23
-        versionName = "1.8.0"
+        versionCode = 26
+        versionName = "1.9.0"
     }
 
     buildTypes {

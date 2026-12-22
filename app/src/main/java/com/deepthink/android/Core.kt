@@ -188,6 +188,9 @@ class Session(
     /** 计时期间切走应用时暂存的草稿（不写进会话记录）。 */
     var draftAnswer: String = ""
 
+    /** 下一个答案的署名来源（自定义 Agent 彩蛋用；默认是 deepthink） */
+    var pendingSource: String = ThinkingMode.SELF
+
     // 计时状态（不持久化）
     private var timerTaskId: String? = null
     private var timerStartedAtMs: Long? = null
@@ -295,7 +298,12 @@ class Session(
         timerStartedAtMs = null
         draftAnswer = ""
 
-        val reply = Message(role = ROLE_REPLY, text = buildReply(elapsed, trimmed), seconds = elapsed)
+        val reply = Message(
+            role = ROLE_REPLY,
+            text = buildReply(elapsed, trimmed),
+            seconds = elapsed,
+            source = pendingSource.also { pendingSource = ThinkingMode.SELF },
+        )
         messages.add(reply)
         save()
         return task to reply
@@ -361,12 +369,12 @@ class Session(
     /**
      * 用户取消了一次 AI 请求：问题留在会话里，后面补一条「已取消」标记。
      */
-    fun markCancelled(question: String) {
+    fun markCancelled(question: String, source: String = ThinkingMode.DEEPSEEK) {
         messages.add(
             Message(
                 role = ROLE_SYSTEM,
                 text = "已取消：$question",
-                source = ThinkingMode.DEEPSEEK,
+                source = source,
             )
         )
         save()

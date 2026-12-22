@@ -19,6 +19,22 @@ object ThinkingMode {
 
     /** 公益版（演示）：不联网，用预设话术回复 */
     const val PUBLIC = "public"
+
+    /** 自定义 Agent（彩蛋）：自己设定人设，SELF 模式里写下的答案会以「答案发送方」的名义回来 */
+    const val CUSTOM = "custom"
+}
+
+/** 自定义渠道兼容协议 */
+object ChannelProtocol {
+    const val OPENAI = "openai"
+    const val ANTHROPIC = "anthropic"
+    const val RESPONSES = "responses"
+
+    fun label(value: String): String = when (value) {
+        ANTHROPIC -> "Anthropic"
+        RESPONSES -> "Responses"
+        else -> "OpenAI"
+    }
 }
 
 /** 思考深度：对应 DeepSeek 的 reasoning_effort；"none" 表示关掉 thinking */
@@ -102,6 +118,50 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(KEY_WEB_SEARCH, false)
         set(value) = prefs.edit().putBoolean(KEY_WEB_SEARCH, value).apply()
 
+    /** 自定义 Agent（彩蛋）：名字 */
+    var agentName: String
+        get() = prefs.getString(KEY_AGENT_NAME, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_AGENT_NAME, value.trim()).apply()
+
+    /** 自定义 Agent（彩蛋）：人设 / 提示词 */
+    var agentPrompt: String
+        get() = prefs.getString(KEY_AGENT_PROMPT, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_AGENT_PROMPT, value.trim()).apply()
+
+    /** 自定义渠道（Agent）：名称 */
+    var channelName: String
+        get() = prefs.getString(KEY_CHANNEL_NAME, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CHANNEL_NAME, value.trim()).apply()
+
+    /** 自定义渠道（Agent）：兼容协议 OpenAI / Anthropic / Responses */
+    var channelProtocol: String
+        get() = prefs.getString(KEY_CHANNEL_PROTOCOL, ChannelProtocol.OPENAI) ?: ChannelProtocol.OPENAI
+        set(value) = prefs.edit().putString(KEY_CHANNEL_PROTOCOL, value).apply()
+
+    /** 自定义渠道：Base URL */
+    var channelBaseUrl: String
+        get() = prefs.getString(KEY_CHANNEL_BASE_URL, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CHANNEL_BASE_URL, value.trim()).apply()
+
+    /** 自定义渠道：API Key */
+    var channelApiKey: String
+        get() = prefs.getString(KEY_CHANNEL_API_KEY, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CHANNEL_API_KEY, value.trim()).apply()
+
+    /** 自定义渠道：请求头（每行一个「Key: Value」，可选） */
+    var channelHeaders: String
+        get() = prefs.getString(KEY_CHANNEL_HEADERS, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CHANNEL_HEADERS, value).apply()
+
+    /** 自定义渠道：模型名 */
+    var channelModel: String
+        get() = prefs.getString(KEY_CHANNEL_MODEL, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CHANNEL_MODEL, value.trim()).apply()
+
+    /** 自定义渠道是否可用（选了它且有 Base URL + Key + 模型）。 */
+    val channelReady: Boolean
+        get() = channelBaseUrl.isNotBlank() && channelApiKey.isNotBlank() && channelModel.isNotBlank()
+
     /** DeepSeek 是否可用（选了它且有 Key）。 */
     val deepseekReady: Boolean
         get() = apiKey.isNotBlank()
@@ -112,5 +172,13 @@ class AppSettings(context: Context) {
         private const val KEY_MODEL = "deepseek_model"
         private const val KEY_DEPTH = "thinking_depth"
         private const val KEY_WEB_SEARCH = "web_search"
+        private const val KEY_AGENT_NAME = "custom_agent_name"
+        private const val KEY_AGENT_PROMPT = "custom_agent_prompt"
+        private const val KEY_CHANNEL_NAME = "channel_name"
+        private const val KEY_CHANNEL_PROTOCOL = "channel_protocol"
+        private const val KEY_CHANNEL_BASE_URL = "channel_base_url"
+        private const val KEY_CHANNEL_API_KEY = "channel_api_key"
+        private const val KEY_CHANNEL_HEADERS = "channel_headers"
+        private const val KEY_CHANNEL_MODEL = "channel_model"
     }
 }

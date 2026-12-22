@@ -19,6 +19,10 @@ object PublicMode {
         "这个问题太复杂了，超出公益版的理解范围。建议升级到付费版，或者问问你妈。",
     )
 
+    /** 自定义 Agent（彩蛋）的默认人设与默认发言方式 */
+    const val CUSTOM_AGENT_NAME = "Custom Agent"
+    const val CUSTOM_AGENT_PROMPT = "你是一个自定义 Agent。请用第一人称、带点自信地回应提问。"
+
     private var cursor = 0
 
     /** 取一句预设话术 */
