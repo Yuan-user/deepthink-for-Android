@@ -73,10 +73,12 @@ class DeepSeekClient(private val settings: AppSettings) {
     /**
      * 向 DeepSeek 提问。
      * [onSuccess] / [onError] 都在主线程回调。
+     * [userContent] 是这条 user 消息的 content：纯文本，或带 image_url 的数组（有图附件时）。
      */
     fun ask(
         question: String,
         historyPairs: List<Pair<String, String>>,
+        userContent: Any = question,
         onSuccess: (DeepSeekReply) -> Unit,
         onError: (String) -> Unit,
     ) {
@@ -91,7 +93,7 @@ class DeepSeekClient(private val settings: AppSettings) {
         Thread {
             val started = System.nanoTime()
             try {
-                val reply = post(key, model, depth, question, historyPairs, null, settings.webSearch)
+                val reply = post(key, model, depth, userContent, historyPairs, null, settings.webSearch)
                 if (cancelled) return@Thread
                 val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
                 main.post {
@@ -185,7 +187,7 @@ class DeepSeekClient(private val settings: AppSettings) {
         key: String,
         model: String,
         depth: String,
-        question: String,
+        userContent: Any,
         historyPairs: List<Pair<String, String>> = emptyList(),
         maxTokens: Int? = null,
         webSearch: Boolean = false,
@@ -196,7 +198,7 @@ class DeepSeekClient(private val settings: AppSettings) {
             messages.put(JSONObject().put("role", "user").put("content", q))
             messages.put(JSONObject().put("role", "assistant").put("content", a))
         }
-        messages.put(JSONObject().put("role", "user").put("content", question))
+        messages.put(JSONObject().put("role", "user").put("content", userContent))
 
         val body = JSONObject()
             .put("model", model)

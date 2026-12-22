@@ -114,9 +114,17 @@ class MainActivity : Activity() {
     private var askingInline = false
     private var savedDraft = ""
 
+    // 提问附件（图片 / 文件）
+    private lateinit var attachmentsRow: LinearLayout
+    private lateinit var addAttachmentButton: TextView
+    private lateinit var questionInputContainer: LinearLayout
+    private val pendingImages = mutableListOf<String>()
+    private val pendingFiles = mutableListOf<String>()
+
     // 任务页
     private lateinit var taskMeta: TextView
     private lateinit var taskQuestion: TextView
+    private lateinit var taskAttachments: LinearLayout
     private lateinit var copyQuestionButton: TextView
     private lateinit var timerLabel: TextView
     private lateinit var answerInput: EditText
@@ -209,6 +217,9 @@ class MainActivity : Activity() {
         val startPage = savedInstanceState?.getInt(STATE_PAGE) ?: PAGE_CHAT
         showPage(startPage)
         answerInput.setText(savedInstanceState?.getString(STATE_DRAFT) ?: "")
+        savedInstanceState?.getStringArrayList(STATE_PENDING_IMAGES)?.let { pendingImages.addAll(it) }
+        savedInstanceState?.getStringArrayList(STATE_PENDING_FILES)?.let { pendingFiles.addAll(it) }
+        refreshAttachments()
         refreshAll()
         updateNav()
         applyModeToUi()
@@ -241,6 +252,8 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_PAGE, page)
         outState.putString(STATE_DRAFT, if (showingPlaceholder()) "" else answerInput.text.toString())
+        outState.putStringArrayList(STATE_PENDING_IMAGES, ArrayList(pendingImages))
+        outState.putStringArrayList(STATE_PENDING_FILES, ArrayList(pendingFiles))
     }
 
     override fun onDestroy() {
@@ -497,6 +510,14 @@ class MainActivity : Activity() {
         )
         composerParams.setMargins(dp(this, 12f), dp(this, 8f), dp(this, 12f), dp(this, 12f))
         chatPage.addView(composer, composerParams)
+        questionInputContainer = composer
+
+        // 待发送的附件（图片缩略图 / 文件名，点 × 移除）
+        attachmentsRow = LinearLayout(this)
+        attachmentsRow.orientation = LinearLayout.HORIZONTAL
+        attachmentsRow.gravity = Gravity.CENTER_VERTICAL
+        attachmentsRow.visibility = View.GONE
+        composer.addView(attachmentsRow)
 
         questionInput = EditText(this)
         questionInput.background = null
@@ -544,6 +565,14 @@ class MainActivity : Activity() {
         questionHint.ellipsize = TextUtils.TruncateAt.END
         composerRow.addView(questionHint, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
+        addAttachmentButton = actionButton("＋", primary = false, compact = true) { showAttachmentSheet() }
+        // 和发送按钮同高、贴右侧，像普通聊天软件输入框的加号
+        addAttachmentButton.gravity = Gravity.CENTER
+        addAttachmentButton.setPadding(dp(this, 10f), dp(this, 6f), dp(this, 10f), dp(this, 6f))
+        val addLp = LinearLayout.LayoutParams(dp(this, 36f), ViewGroup.LayoutParams.WRAP_CONTENT)
+        addLp.marginEnd = dp(this, 6f)
+        composerRow.addView(addAttachmentButton, addLp)
+
         sendQuestionButton = actionButton("发送", primary = true, compact = false) { onSendButtonTap() }
         composerRow.addView(sendQuestionButton)
     }
@@ -590,6 +619,10 @@ class MainActivity : Activity() {
         qParams.topMargin = dp(this, 8f)
         qParams.bottomMargin = dp(this, 6f)
         card.addView(taskQuestion, qParams)
+
+        taskAttachments = LinearLayout(this)
+        taskAttachments.orientation = LinearLayout.HORIZONTAL
+        card.addView(taskAttachments)
 
         taskEmptyText = text("\uD83C\uDF89 所有任务都完成了，去会话里提问吧。", 13f, C_TEXT_DIM)
         taskEmptyText.visibility = View.GONE
@@ -932,8 +965,19 @@ class MainActivity : Activity() {
                         rounded(C_BG_ELEVATED, 14f, C_BORDER)
                     }
                     bubble.setPadding(dp(this, 14f), dp(this, 10f), dp(this, 14f), dp(this, 10f))
-                    val body = text(message.text, 15f, if (queued) C_QUEUE_BLUE else C_TEXT)
-                    bubble.addView(body)
+                    val hasAttachments = !message.images.isNullOrEmpty() || !message.files.isNullOrEmpty()
+                    if (!hasAttachments || message.text.isNotBlank()) {
+                        val body = text(message.text, 15f, if (queued) C_QUEUE_BLUE else C_TEXT)
+                        bubble.addView(body)
+                    }
+                    if (hasAttachments) {
+                        val row = LinearLayout(this)
+                        row.orientation = LinearLayout.HORIZONTAL
+                        bubble.addView(row, LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(this@MainActivity, 4f) })
+                        renderAttachmentThumbs(row, message.images.orEmpty(), message.files.orEmpty(), compact = true)
+                    }
                     if (queued) {
                         bubble.isClickable = true
                         bubble.setOnClickListener { withdrawQueued(message.text) }
@@ -1020,7 +1064,8 @@ class MainActivity : Activity() {
 
     private fun refreshSendState() {
         val hasText = questionInput.text.toString().trim().isNotEmpty()
-        val enabled = hasText && !session.blocked
+        val hasAttachments = pendingImages.isNotEmpty() || pendingFiles.isNotEmpty()
+        val enabled = (hasText || hasAttachments) && !session.blocked
         setButtonEnabled(sendQuestionButton, enabled, primary = true)
     }
 
@@ -1036,6 +1081,7 @@ class MainActivity : Activity() {
             copyQuestionButton.visibility = View.GONE
             taskQuestion.text = ""
             taskQuestion.visibility = View.GONE
+            taskAttachments.removeAllViews()
             taskEmptyText.visibility = View.VISIBLE
             timerLabel.text = ""
             taskHint.text = "去「询问」提问后，这里会生成一个需要你自己回答的任务。"
@@ -1055,6 +1101,8 @@ class MainActivity : Activity() {
                 if (timing) "计时中" else "待作答"
         taskMeta.setTextColor(C_ACCENT)
         taskQuestion.text = task.question
+        taskAttachments.removeAllViews()
+        renderAttachmentThumbs(taskAttachments, task.images, task.files, compact = true)
 
         if (timing) {
             timerLabel.setTextColor(C_OK)
@@ -1307,11 +1355,222 @@ class MainActivity : Activity() {
             showPage(PAGE_TASK)
             return
         }
-        if (questionInput.text.toString().trim().isEmpty()) {
-            setStatus("先写下一个问题再发送", C_WARN)
+        if (questionInput.text.toString().trim().isEmpty() &&
+            pendingImages.isEmpty() && pendingFiles.isEmpty()) {
+            setStatus("先写下一个问题或加个附件再发送", C_WARN)
             return
         }
         submitQuestion()
+    }
+
+    // ------------------------------------------------------------ 上传附件（相册 / 文件）
+
+    /** 输入框左下角「＋」：选相册或文件。 */
+    private fun showAttachmentSheet() {
+        val items = arrayOf("从相册选图片", "从文件选文件")
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("上传附件")
+            .setItems(items) { _, which ->
+                if (which == 0) openImagePicker() else openFilePicker()
+            }
+            .show()
+    }
+
+    private fun openImagePicker() {
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+        }
+        try {
+            startActivityForResult(Intent.createChooser(intent, "选择图片"), REQUEST_PICK_IMAGES)
+        } catch (e: Exception) {
+            Toast.makeText(this, "没有找到可用的图片选择器", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openFilePicker() {
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        try {
+            startActivityForResult(Intent.createChooser(intent, "选择文件"), REQUEST_PICK_FILES)
+        } catch (e: Exception) {
+            Toast.makeText(this, "没有找到可用的文件选择器", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** 选完图片：后台复制进私有目录，然后加进待发送列表。 */
+    private fun onPickedImages(data: Intent?) {
+        val uris = collectUris(data)
+        if (uris.isEmpty()) return
+        setStatus("正在处理图片…", C_TEXT_DIM)
+        Thread {
+            val added = mutableListOf<String>()
+            for (uri in uris) {
+                Attachments.importImage(this, uri)?.let { added.add(it.storedName) }
+            }
+            runOnUiThread {
+                if (added.isEmpty()) {
+                    Toast.makeText(this, "图片读取失败，换一张试试", Toast.LENGTH_LONG).show()
+                } else {
+                    val room = MAX_IMAGES - pendingImages.size
+                    val accepted = added.take(room)
+                    pendingImages.addAll(accepted)
+                    added.drop(accepted.size).forEach { Attachments.remove(this, it) }
+                    refreshAttachments()
+                    setStatus("已添加 ${accepted.size} 张图片", C_OK)
+                }
+            }
+        }.start()
+    }
+
+    /** 选完文件：后台复制，然后加进待发送列表。 */
+    private fun onPickedFiles(data: Intent?) {
+        val uris = collectUris(data)
+        if (uris.isEmpty()) return
+        setStatus("正在处理文件…", C_TEXT_DIM)
+        Thread {
+            val added = mutableListOf<String>()
+            for (uri in uris) {
+                Attachments.importFile(this, uri)?.let { added.add(it.storedName) }
+            }
+            runOnUiThread {
+                if (added.isEmpty()) {
+                    Toast.makeText(this, "文件读取失败（可能超过 20MB）", Toast.LENGTH_LONG).show()
+                } else {
+                    val room = MAX_FILES - pendingFiles.size
+                    val accepted = added.take(room)
+                    pendingFiles.addAll(accepted)
+                    added.drop(accepted.size).forEach { Attachments.remove(this, it) }
+                    refreshAttachments()
+                    setStatus("已添加 ${accepted.size} 个文件", C_OK)
+                }
+            }
+        }.start()
+    }
+
+    private fun collectUris(data: Intent?): List<Uri> {
+        val out = mutableListOf<Uri>()
+        if (data == null) return out
+        val clip = data.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { out.add(it) }
+            }
+        } else {
+            data.data?.let { out.add(it) }
+        }
+        return out.distinct()
+    }
+
+    /** 把待发送的图片 / 文件画成缩略图和文件名条。 */
+    private fun refreshAttachments() {
+        if (!::attachmentsRow.isInitialized) return
+        attachmentsRow.removeAllViews()
+        attachmentsRow.visibility = if (pendingImages.isEmpty() && pendingFiles.isEmpty()) View.GONE else View.VISIBLE
+
+        for (name in pendingImages) {
+            val box = FrameLayout(this)
+            val image = ImageView(this)
+            image.scaleType = ImageView.ScaleType.CENTER_CROP
+            val bmp = Attachments.decodeImage(this, name, 256)
+            if (bmp != null) image.setImageBitmap(bmp) else image.setBackgroundColor(C_BG_ELEVATED)
+            box.addView(image, FrameLayout.LayoutParams(dp(this, 56f), dp(this, 56f)))
+            val remove = TextView(this)
+            remove.text = "×"
+            remove.textSize = 12f
+            remove.gravity = Gravity.CENTER
+            remove.setTextColor(Color.WHITE)
+            remove.background = rounded(0x99000000.toInt(), 12f, null)
+            remove.isClickable = true
+            remove.setOnClickListener {
+                pendingImages.remove(name)
+                refreshAttachments()
+            }
+            box.addView(remove, FrameLayout.LayoutParams(dp(this, 20f), dp(this, 20f), Gravity.END or Gravity.TOP))
+            attachmentsRow.addView(box, LinearLayout.LayoutParams(dp(this, 56f), dp(this, 56f)).apply {
+                marginEnd = dp(this@MainActivity, 8f)
+                topMargin = dp(this@MainActivity, 6f)
+            })
+        }
+
+        for (name in pendingFiles) {
+            val chip = LinearLayout(this)
+            chip.orientation = LinearLayout.HORIZONTAL
+            chip.gravity = Gravity.CENTER_VERTICAL
+            chip.background = rounded(C_BG_ELEVATED, 10f, C_BORDER)
+            chip.setPadding(dp(this, 8f), dp(this, 6f), dp(this, 6f), dp(this, 6f))
+            val label = text("📄 ${Attachments.displayName(name)}", 12f, C_TEXT)
+            label.maxLines = 1
+            label.ellipsize = TextUtils.TruncateAt.END
+            label.maxWidth = dp(this, 130f)
+            chip.addView(label)
+            val remove = TextView(this)
+            remove.text = "×"
+            remove.textSize = 14f
+            remove.gravity = Gravity.CENTER
+            remove.setTextColor(C_TEXT_DIM)
+            remove.setPadding(dp(this, 6f), 0, dp(this, 2f), 0)
+            remove.isClickable = true
+            remove.setOnClickListener {
+                pendingFiles.remove(name)
+                refreshAttachments()
+            }
+            chip.addView(remove)
+            attachmentsRow.addView(chip, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(this@MainActivity, 8f)
+                topMargin = dp(this@MainActivity, 6f)
+            })
+        }
+    }
+
+    /** 渲染一组附件缩略图 / 文件名（用于对话气泡和任务卡片）。 */
+    private fun renderAttachmentThumbs(container: LinearLayout, images: List<String>, files: List<String>, compact: Boolean) {
+        val edge = if (compact) 56f else 72f
+        for (name in images.filter { Attachments.exists(this, it) }) {
+            val image = ImageView(this)
+            image.scaleType = ImageView.ScaleType.CENTER_CROP
+            image.background = rounded(C_BG_ELEVATED, 8f, null)
+            val bmp = Attachments.decodeImage(this, name, 256)
+            if (bmp != null) image.setImageBitmap(bmp)
+            container.addView(image, LinearLayout.LayoutParams(dp(this, edge), dp(this, edge)).apply {
+                marginEnd = dp(this@MainActivity, 6f)
+                topMargin = dp(this@MainActivity, 4f)
+            })
+        }
+        for (name in files) {
+            val chip = text("📄 ${Attachments.displayName(name)}", 12f, C_TEXT_DIM)
+            chip.maxLines = 1
+            chip.ellipsize = TextUtils.TruncateAt.END
+            chip.setPadding(dp(this, 8f), dp(this, 5f), dp(this, 8f), dp(this, 5f))
+            chip.background = rounded(C_BG_INPUT, 8f, C_BORDER)
+            container.addView(chip, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(this@MainActivity, 6f)
+                topMargin = dp(this@MainActivity, 4f)
+            })
+        }
+    }
+
+    /** 清空待发送附件（并删除私有目录里的文件）。 */
+    private fun clearPendingAttachments() {
+        for (name in pendingImages) Attachments.remove(this, name)
+        for (name in pendingFiles) Attachments.remove(this, name)
+        pendingImages.clear()
+        pendingFiles.clear()
+        refreshAttachments()
+    }
+
+    /** 把待发送附件同步进 Session，供提交时写入消息。 */
+    private fun syncDraftAttachments() {
+        session.draftImages.clear()
+        session.draftImages.addAll(pendingImages)
+        session.draftFiles.clear()
+        session.draftFiles.addAll(pendingFiles)
     }
 
     /** 从任务页点「＋ 提问」：回到会话页、聚焦输入框，写完后原地提交。 */
@@ -1333,11 +1592,18 @@ class MainActivity : Activity() {
     }
 
     private fun submitQuestion() {
-        val text = questionInput.text.toString().trim()
-        if (text.isEmpty()) {
-            setStatus("先写下一个问题再发送", C_WARN)
+        val rawText = questionInput.text.toString().trim()
+        if (rawText.isEmpty() && pendingImages.isEmpty() && pendingFiles.isEmpty()) {
+            setStatus("先写下一个问题或加个附件再发送", C_WARN)
             return
         }
+        // 只发附件没问题：正文用占位说明
+        val attachmentNote = listOf(
+            if (pendingImages.isNotEmpty()) "${pendingImages.size} 张图片" else "",
+            if (pendingFiles.isNotEmpty()) "${pendingFiles.size} 个文件" else "",
+        ).filter { it.isNotEmpty() }.joinToString("、")
+        val text = rawText.ifEmpty { "（发送了附件：$attachmentNote）" }
+        syncDraftAttachments()
         if (settings.mode == ThinkingMode.DEEPSEEK) {
             submitToDeepSeek(text)
             return
@@ -1357,6 +1623,7 @@ class MainActivity : Activity() {
             return
         }
         questionInput.setText("")
+        clearPendingAttachments()
         cancelInlineQuestion(clear = false)
         renderTranscript()
         refreshTaskCard()
@@ -1367,6 +1634,7 @@ class MainActivity : Activity() {
 
     /** 公益版：不联网，用预设话术回复，回复里标注「公益版」。 */
     private fun submitToPublic(question: String) {
+        syncDraftAttachments()
         try {
             session.submitAiQuestion(question)
         } catch (e: Exception) {
@@ -1374,14 +1642,21 @@ class MainActivity : Activity() {
             return
         }
         questionInput.setText("")
+        clearPendingAttachments()
         cancelInlineQuestion(clear = false)
         renderTranscript()
         refreshSessionCopy()
         refreshStatus()
         // 模拟一点「思考时间」，并明确标注这是公益版
+        val lastUser = session.messages.lastOrNull { it.role == ROLE_USER }
+        val attachmentNote = listOfNotNull(
+            lastUser?.images?.takeIf { it.isNotEmpty() }?.size?.let { "$it 张图片" },
+            lastUser?.files?.takeIf { it.isNotEmpty() }?.size?.let { "$it 个文件" },
+        ).joinToString("、")
         val seconds = 1.2 + (question.length % 7) * 0.3
         session.addAiReply(
-            "（deepseek 公益版）" + PublicMode.nextLine(),
+            "（deepseek 公益版）" + PublicMode.nextLine() +
+                    if (attachmentNote.isNotEmpty()) "（已收到附件：$attachmentNote，但公益版说了它看不懂）" else "",
             seconds,
             source = ThinkingMode.PUBLIC,
         )
@@ -1410,6 +1685,7 @@ class MainActivity : Activity() {
         waitingReply = true
         inFlightQuestion = question
         questionInput.setText("")
+        syncDraftAttachments()
         cancelInlineQuestion(clear = false)
         try {
             session.submitAiQuestion(question)
@@ -1418,13 +1694,17 @@ class MainActivity : Activity() {
             setStatus(e.message ?: "提问失败", C_WARN)
             return
         }
+        clearPendingAttachments()
         renderTranscript()
         refreshSessionCopy()
         refreshStatus()
         setStatus("正在等 ${customAgentName()} 回复……", C_TEXT_DIM)
+        val lastUser = session.messages.lastOrNull { it.role == ROLE_USER }
+        val content = buildChannelContent(question, lastUser)
         channel.ask(
             question,
             aiHistoryPairs(),
+            userContent = content,
             onSuccess = { reply ->
                 waitingReply = false
                 inFlightQuestion = null
@@ -1457,7 +1737,9 @@ class MainActivity : Activity() {
         var pendingQuestion: String? = null
         for (message in session.messages) {
             when (message.role) {
-                ROLE_USER -> pendingQuestion = message.text
+                ROLE_USER -> pendingQuestion = Attachments.textWithAttachments(
+                    this, message.text, message.images.orEmpty(), message.files.orEmpty()
+                )
                 ROLE_REPLY -> {
                     // 只有 DeepSeek 的真回答进入上下文；deepthink 自己写的答案和公益版话术不算
                     val q = pendingQuestion
@@ -1470,6 +1752,26 @@ class MainActivity : Activity() {
             }
         }
         return pairs
+    }
+
+    /** 这一轮 user 消息要发给自定义渠道的内容（图片按协议转成对应格式）。 */
+    private fun buildChannelContent(question: String, lastUser: Message?): Any {
+        val images = lastUser?.images.orEmpty()
+        val files = lastUser?.files.orEmpty()
+        val text = Attachments.textWithAttachments(this, question, images, files)
+        return when (settings.channelProtocol) {
+            ChannelProtocol.ANTHROPIC -> Attachments.anthropicContent(this, text, images)
+            ChannelProtocol.RESPONSES -> Attachments.responsesContent(this, text, images)
+            else -> Attachments.openAiContent(this, text, images)
+        }
+    }
+
+    /** 这一轮 user 消息要发给 DeepSeek 的内容：有图片时用带 image_url 的数组，文件转成文本。 */
+    private fun buildDeepSeekContent(question: String, lastUser: Message?): Any {
+        val images = lastUser?.images.orEmpty()
+        val files = lastUser?.files.orEmpty()
+        val text = Attachments.textWithAttachments(this, question, images, files)
+        return Attachments.openAiContent(this, text, images)
     }
 
     /** DeepSeek 模式：把问题发给 API，收到后以「已深度思考X秒：」回复写回会话。 */
@@ -1486,6 +1788,7 @@ class MainActivity : Activity() {
         waitingReply = true
         inFlightQuestion = question
         questionInput.setText("")
+        syncDraftAttachments()
         cancelInlineQuestion(clear = false)
         try {
             session.submitAiQuestion(question)
@@ -1494,13 +1797,17 @@ class MainActivity : Activity() {
             setStatus(e.message ?: "提问失败", C_WARN)
             return
         }
+        clearPendingAttachments()
         renderTranscript()
         refreshSessionCopy()
         refreshStatus()
         setStatus("正在等 DeepSeek 回复……", C_TEXT_DIM)
+        val lastUser = session.messages.lastOrNull { it.role == ROLE_USER }
+        val content = buildDeepSeekContent(question, lastUser)
         deepSeek.ask(
             question,
             aiHistoryPairs(),
+            userContent = content,
             onSuccess = { reply ->
                 waitingReply = false
                 inFlightQuestion = null
@@ -1533,6 +1840,7 @@ class MainActivity : Activity() {
         }
         questionQueue.addLast(question)
         questionInput.setText("")
+        syncDraftAttachments()
         cancelInlineQuestion(clear = false)
         // 问题先记进会话，显示为「排队中」
         try {
@@ -1542,6 +1850,7 @@ class MainActivity : Activity() {
             setStatus(e.message ?: "提问失败", C_WARN)
             return
         }
+        clearPendingAttachments()
         renderTranscript()
         refreshStatus()
         setStatus("已排队（${questionQueue.size}/$MAX_QUEUE），回复完自动发送", C_TEXT_DIM)
@@ -1742,6 +2051,14 @@ class MainActivity : Activity() {
     @Deprecated("旧式 onActivityResult，为了不引入 AndroidX 保留")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_PICK_IMAGES) {
+            if (resultCode == RESULT_OK) onPickedImages(data) else setStatus("已取消选择图片", C_TEXT_FAINT)
+            return
+        }
+        if (requestCode == REQUEST_PICK_FILES) {
+            if (resultCode == RESULT_OK) onPickedFiles(data) else setStatus("已取消选择文件", C_TEXT_FAINT)
+            return
+        }
         if (requestCode == REQUEST_PICK_BACKGROUND) {
             if (resultCode != RESULT_OK || data?.data == null) return
             val uri = data.data!!
@@ -1806,6 +2123,7 @@ class MainActivity : Activity() {
             .setMessage("确定清空所有对话与任务记录吗？此操作不可撤销。")
             .setPositiveButton("清空") { _, _ ->
                 session.clear()
+                clearPendingAttachments()
                 questionInput.setText("")
                 answerInput.setText("")
                 setPlaceholder()
@@ -3083,6 +3401,14 @@ class MainActivity : Activity() {
 
         private const val REQUEST_EXPORT = 1001
         private const val REQUEST_PICK_BACKGROUND = 1002
+        private const val REQUEST_PICK_IMAGES = 1003
+        private const val REQUEST_PICK_FILES = 1004
+        private const val STATE_PENDING_IMAGES = "pending_images"
+        private const val STATE_PENDING_FILES = "pending_files"
+
+        /** 一次提问最多带几张图 / 几个文件 */
+        private const val MAX_IMAGES = 4
+        private const val MAX_FILES = 4
         private const val STATE_PAGE = "page"
         private const val STATE_DRAFT = "draft"
     }

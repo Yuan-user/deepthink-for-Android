@@ -86,6 +86,10 @@ data class Message(
     val source: String? = null,
     /** DeepSeek 本次请求的 token 用量（老消息没有） */
     val usage: TokenUsage? = null,
+    /** 用户随问题附带的图片（应用私有目录里的文件名） */
+    val images: List<String>? = null,
+    /** 用户随问题附带的文件（应用私有目录里的文件名） */
+    val files: List<String>? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("role", role)
@@ -94,6 +98,12 @@ data class Message(
         seconds?.let { put("seconds", it) }
         reasoning?.let { put("reasoning", it) }
         source?.let { put("source", it) }
+        images?.takeIf { it.isNotEmpty() }?.let { list ->
+            put("images", JSONArray().apply { list.forEach { put(it) } })
+        }
+        files?.takeIf { it.isNotEmpty() }?.let { list ->
+            put("files", JSONArray().apply { list.forEach { put(it) } })
+        }
         usage?.let {
             put(
                 "usage",
@@ -124,7 +134,19 @@ data class Message(
                     cacheMissTokens = it.optInt("cache_miss", 0),
                 )
             },
+            images = stringListFrom(data.optJSONArray("images")),
+            files = stringListFrom(data.optJSONArray("files")),
         )
+
+        private fun stringListFrom(array: JSONArray?): List<String>? {
+            if (array == null || array.length() == 0) return null
+            val out = mutableListOf<String>()
+            for (i in 0 until array.length()) {
+                val value = array.optString(i, "")
+                if (value.isNotBlank()) out.add(value)
+            }
+            return out.ifEmpty { null }
+        }
     }
 }
 
@@ -137,6 +159,8 @@ data class Task(
     var answer: String? = null,
     var elapsed: Double? = null,
     var status: String = TASK_PENDING,
+    val images: List<String> = emptyList(),
+    val files: List<String> = emptyList(),
 ) {
     val isPending: Boolean get() = status == TASK_PENDING
 
@@ -148,6 +172,8 @@ data class Task(
         put("answer", answer ?: JSONObject.NULL)
         elapsed?.let { put("elapsed", it) }
         put("status", status)
+        if (images.isNotEmpty()) put("images", JSONArray().apply { images.forEach { put(it) } })
+        if (files.isNotEmpty()) put("files", JSONArray().apply { files.forEach { put(it) } })
     }
 
     companion object {
@@ -159,7 +185,19 @@ data class Task(
             answer = if (data.has("answer") && !data.isNull("answer")) data.optString("answer") else null,
             elapsed = if (data.has("elapsed") && !data.isNull("elapsed")) data.optDouble("elapsed") else null,
             status = data.optString("status", TASK_DONE),
+            images = arraysToList(data.optJSONArray("images")),
+            files = arraysToList(data.optJSONArray("files")),
         )
+
+        private fun arraysToList(array: JSONArray?): List<String> {
+            if (array == null || array.length() == 0) return emptyList()
+            val out = mutableListOf<String>()
+            for (i in 0 until array.length()) {
+                val value = array.optString(i, "")
+                if (value.isNotBlank()) out.add(value)
+            }
+            return out
+        }
     }
 }
 
@@ -187,6 +225,10 @@ class Session(
 
     /** 计时期间切走应用时暂存的草稿（不写进会话记录）。 */
     var draftAnswer: String = ""
+
+    /** 提问输入框里已附加的图片 / 文件（应用私有目录里的文件名），发送后清空 */
+    val draftImages = mutableListOf<String>()
+    val draftFiles = mutableListOf<String>()
 
     /** 下一个答案的署名来源（自定义 Agent 彩蛋用；默认是 deepthink） */
     var pendingSource: String = ThinkingMode.SELF
@@ -247,10 +289,14 @@ class Session(
     fun submitQuestion(text: String): Task {
         val question = text.trim()
         if (question.isEmpty()) throw IllegalArgumentException("问题不能为空")
-        val task = Task(question = question)
+        val images = draftImages.toList()
+        val files = draftFiles.toList()
+        val task = Task(question = question, images = images, files = files)
         tasks.add(task)
-        messages.add(Message(role = ROLE_USER, text = question))
+        messages.add(Message(role = ROLE_USER, text = question, images = images, files = files))
         messages.add(Message(role = ROLE_SYSTEM, text = holdPrompt))
+        draftImages.clear()
+        draftFiles.clear()
         save()
         return task
     }
@@ -332,7 +378,11 @@ class Session(
     fun submitAiQuestion(text: String) {
         val question = text.trim()
         if (question.isEmpty()) throw IllegalArgumentException("问题不能为空")
-        messages.add(Message(role = ROLE_USER, text = question))
+        val images = draftImages.toList()
+        val files = draftFiles.toList()
+        messages.add(Message(role = ROLE_USER, text = question, images = images, files = files))
+        draftImages.clear()
+        draftFiles.clear()
         save()
     }
 

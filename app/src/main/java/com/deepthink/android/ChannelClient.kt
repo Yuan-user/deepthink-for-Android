@@ -35,10 +35,13 @@ class ChannelClient(private val settings: AppSettings) {
         activeConnection = null
     }
 
-    /** 当前正在进行的请求是否已取消（给停止按钮用）。 */
+    /**
+     * 发问题。 [userContent] 按协议由调用方构造：纯文本，或对应协议的附件 content 数组。
+     */
     fun ask(
         question: String,
         historyPairs: List<Pair<String, String>>,
+        userContent: Any = question,
         onSuccess: (DeepSeekReply) -> Unit,
         onError: (String) -> Unit,
     ) {
@@ -53,7 +56,10 @@ class ChannelClient(private val settings: AppSettings) {
         Thread {
             val started = System.nanoTime()
             try {
-                val reply = request(baseUrl, key, model, settings.channelProtocol, settings.channelHeaders, question, historyPairs)
+                val reply = request(
+                    baseUrl, key, model, settings.channelProtocol, settings.channelHeaders,
+                    question, userContent, historyPairs
+                )
                 if (cancelled) return@Thread
                 val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
                 main.post { if (!cancelled) onSuccess(reply.copy(elapsedSeconds = elapsed)) }
@@ -119,6 +125,7 @@ class ChannelClient(private val settings: AppSettings) {
         protocol: String,
         headers: String,
         question: String,
+        userContent: Any,
         historyPairs: List<Pair<String, String>>,
     ): DeepSeekReply {
         val path = when (protocol) {
@@ -128,13 +135,23 @@ class ChannelClient(private val settings: AppSettings) {
         }
         val body = JSONObject()
         body.put("model", model)
-        val messages = JSONArray()
-        for ((q, a) in historyPairs.takeLast(6)) {
-            messages.put(JSONObject().put("role", "user").put("content", q))
-            messages.put(JSONObject().put("role", "assistant").put("content", a))
+        if (protocol == ChannelProtocol.RESPONSES) {
+            val input = JSONArray()
+            for ((q, a) in historyPairs.takeLast(6)) {
+                input.put(JSONObject().put("role", "user").put("content", q))
+                input.put(JSONObject().put("role", "assistant").put("content", a))
+            }
+            input.put(JSONObject().put("role", "user").put("content", userContent))
+            body.put("input", input)
+        } else {
+            val messages = JSONArray()
+            for ((q, a) in historyPairs.takeLast(6)) {
+                messages.put(JSONObject().put("role", "user").put("content", q))
+                messages.put(JSONObject().put("role", "assistant").put("content", a))
+            }
+            messages.put(JSONObject().put("role", "user").put("content", userContent))
+            body.put("messages", messages)
         }
-        messages.put(JSONObject().put("role", "user").put("content", question))
-        body.put("messages", messages)
         body.put("stream", false)
         if (protocol == ChannelProtocol.ANTHROPIC) {
             body.put("max_tokens", 4096)
