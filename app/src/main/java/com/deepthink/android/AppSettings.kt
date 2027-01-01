@@ -24,6 +24,22 @@ object ThinkingMode {
     const val CUSTOM = "custom"
 }
 
+/** 联网搜索提供方 */
+object SearchProvider {
+    /** 官方：DeepSeek 服务端工具 deepseek_web_search */
+    const val OFFICIAL = "official"
+    /** 第三方：用户自己的搜索接口 */
+    const val CUSTOM = "custom"
+    /** AnySearch（可选，非官方推荐，只是方便） */
+    const val ANYSEARCH = "anysearch"
+
+    fun label(value: String): String = when (value) {
+        CUSTOM -> "自定义"
+        ANYSEARCH -> "AnySearch"
+        else -> "官方"
+    }
+}
+
 /** 自定义渠道兼容协议 */
 object ChannelProtocol {
     const val OPENAI = "openai"
@@ -162,6 +178,31 @@ class AppSettings(context: Context) {
     val channelReady: Boolean
         get() = channelBaseUrl.isNotBlank() && channelApiKey.isNotBlank() && channelModel.isNotBlank()
 
+    /** 联网搜索提供方：official / custom / anysearch */
+    var searchProvider: String
+        get() = prefs.getString(KEY_SEARCH_PROVIDER, SearchProvider.OFFICIAL) ?: SearchProvider.OFFICIAL
+        set(value) = prefs.edit().putString(KEY_SEARCH_PROVIDER, value).apply()
+
+    /** 第三方自定义搜索：接口地址（POST JSON，见 SearchClient） */
+    var customSearchUrl: String
+        get() = prefs.getString(KEY_CUSTOM_SEARCH_URL, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CUSTOM_SEARCH_URL, value.trim()).apply()
+
+    /** 第三方自定义搜索：API Key（可选） */
+    var customSearchKey: String
+        get() = prefs.getString(KEY_CUSTOM_SEARCH_KEY, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CUSTOM_SEARCH_KEY, value.trim()).apply()
+
+    /** AnySearch API Key（可留空，匿名有额度） */
+    var anysearchKey: String
+        get() = prefs.getString(KEY_ANYSEARCH_KEY, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_ANYSEARCH_KEY, value.trim()).apply()
+
+    /** AnySearch 每次返回的结果数 */
+    var anysearchMaxResults: Int
+        get() = prefs.getInt(KEY_ANYSEARCH_MAX_RESULTS, 10)
+        set(value) = prefs.edit().putInt(KEY_ANYSEARCH_MAX_RESULTS, value.coerceIn(1, 50)).apply()
+
     /** DeepSeek 是否可用（选了它且有 Key）。 */
     val deepseekReady: Boolean
         get() = apiKey.isNotBlank()
@@ -180,5 +221,10 @@ class AppSettings(context: Context) {
         private const val KEY_CHANNEL_API_KEY = "channel_api_key"
         private const val KEY_CHANNEL_HEADERS = "channel_headers"
         private const val KEY_CHANNEL_MODEL = "channel_model"
+        private const val KEY_SEARCH_PROVIDER = "search_provider"
+        private const val KEY_CUSTOM_SEARCH_URL = "custom_search_url"
+        private const val KEY_CUSTOM_SEARCH_KEY = "custom_search_key"
+        private const val KEY_ANYSEARCH_KEY = "anysearch_key"
+        private const val KEY_ANYSEARCH_MAX_RESULTS = "anysearch_max_results"
     }
 }

@@ -159,6 +159,9 @@ class MainActivity : Activity() {
     /** 自定义渠道（Agent）客户端 */
     private lateinit var channel: ChannelClient
 
+    /** 搜索客户端（AnySearch / 自定义搜索接口） */
+    private lateinit var searchClient: SearchClient
+
     /** DeepSeek 模式下正在等待回复 */
     private var waitingReply = false
 
@@ -208,6 +211,10 @@ class MainActivity : Activity() {
         settings = AppSettings(this)
         deepSeek = DeepSeekClient(settings)
         channel = ChannelClient(settings)
+        searchClient = SearchClient()
+        // DeepSeek / 自定义渠道的 function calling：模型调用 web_search 时，按当前联网提供方本地执行
+        deepSeek.searchToolRunner = { query -> querySearchSync(query) }
+        channel.searchRunner = { query -> querySearchSync(query) }
         session = Session(File(filesDir, "session.json"))
         session.onHoldPromptChanged = { refreshSessionCopy() }
         session.load()
@@ -900,9 +907,17 @@ class MainActivity : Activity() {
             sendQuestionButton.text = "先完成任务"
         } else {
             questionHint.text = when (settings.mode) {
-                ThinkingMode.DEEPSEEK -> "DeepSeek 会直接回答（消耗余额）"
+                ThinkingMode.DEEPSEEK -> if (webSearchEnabled()) {
+                    "DeepSeek 会直接回答（已开联网搜索：${searchProviderLabel()}）"
+                } else {
+                    "DeepSeek 会直接回答（消耗余额）"
+                }
                 ThinkingMode.PUBLIC -> "公益版：不联网，用预设话术回复"
-                ThinkingMode.CUSTOM -> "${customAgentName()}：自定义渠道直接回答"
+                ThinkingMode.CUSTOM -> if (webSearchEnabled()) {
+                    "${customAgentName()}：自定义渠道直接回答（已开联网搜索：${searchProviderLabel()}）"
+                } else {
+                    "${customAgentName()}：自定义渠道直接回答"
+                }
                 else -> "提问后需要先完成思考任务"
             }
             questionHint.setTextColor(C_TEXT_FAINT)
@@ -1701,10 +1716,12 @@ class MainActivity : Activity() {
         setStatus("正在等 ${customAgentName()} 回复……", C_TEXT_DIM)
         val lastUser = session.messages.lastOrNull { it.role == ROLE_USER }
         val content = buildChannelContent(question, lastUser)
+        val localSearch = webSearchEnabled() && settings.searchProvider != SearchProvider.OFFICIAL
         channel.ask(
             question,
             aiHistoryPairs(),
             userContent = content,
+            localSearchTool = localSearch,
             onSuccess = { reply ->
                 waitingReply = false
                 inFlightQuestion = null
@@ -1804,10 +1821,12 @@ class MainActivity : Activity() {
         setStatus("正在等 DeepSeek 回复……", C_TEXT_DIM)
         val lastUser = session.messages.lastOrNull { it.role == ROLE_USER }
         val content = buildDeepSeekContent(question, lastUser)
+        val localSearch = webSearchEnabled() && settings.searchProvider != SearchProvider.OFFICIAL
         deepSeek.ask(
             question,
             aiHistoryPairs(),
             userContent = content,
+            localSearchTool = localSearch,
             onSuccess = { reply ->
                 waitingReply = false
                 inFlightQuestion = null
@@ -1879,6 +1898,7 @@ class MainActivity : Activity() {
         if (!waitingReply) return
         deepSeek.cancel()
         channel.cancel()
+        searchClient.cancel()
         waitingReply = false
         val q = inFlightQuestion
         inFlightQuestion = null
@@ -2012,6 +2032,7 @@ class MainActivity : Activity() {
         val items = arrayOf(
             "外观（主题 / 字号 / 背景图）",
             "思考方式（deepthink / DeepSeek）",
+            "联网服务提供方",
             "自定义 Agent（渠道配置）",
             "修改提示语",
         )
@@ -2021,7 +2042,8 @@ class MainActivity : Activity() {
                 when (which) {
                     0 -> showAppearancePicker()
                     1 -> showModePicker()
-                    2 -> showChannelConfig()
+                    2 -> showSearchSettings()
+                    3 -> showChannelConfig()
                     else -> editHoldPrompt()
                 }
             }
@@ -2923,6 +2945,347 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    /**
+     * 同步执行一次搜索（在后台线程里调用）：给 DeepSeek function calling 和渠道搜索用。
+     * official 走 DeepSeek 服务端工具，不会到这里；这里只处理 custom / anysearch。
+     */
+    private fun querySearchSync(query: String): String {
+        return try {
+            val url = if (settings.searchProvider == SearchProvider.ANYSEARCH) {
+                "https://api.anysearch.com/v1/search"
+            } else {
+                settings.customSearchUrl
+            }
+            if (url.isBlank()) return "搜索失败：还没配置搜索接口地址"
+            val body = org.json.JSONObject()
+            if (settings.searchProvider == SearchProvider.ANYSEARCH) {
+                body.put("query", query)
+                body.put("max_results", settings.anysearchMaxResults.coerceIn(1, 50))
+            } else {
+                body.put("query", query)
+                body.put("q", query)
+                body.put("max_results", 10)
+            }
+            val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection)
+            try {
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 15_000
+                conn.readTimeout = 40_000
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("Accept", "application/json")
+                if (settings.searchProvider == SearchProvider.ANYSEARCH) {
+                    conn.setRequestProperty("x-anysearch-client", "deepthink-android")
+                    if (settings.anysearchKey.isNotBlank()) {
+                        conn.setRequestProperty("Authorization", "Bearer ${settings.anysearchKey}")
+                    }
+                } else if (settings.customSearchKey.isNotBlank()) {
+                    conn.setRequestProperty("Authorization", "Bearer ${settings.customSearchKey}")
+                }
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                if (code !in 200..299) return "搜索失败（HTTP $code）：${text.take(200)}"
+                val hits = parseSearchHits(text)
+                if (hits.isEmpty()) return "没有搜到与「$query」相关的结果"
+                buildString {
+                    append("关于「$query」的搜索结果：\n")
+                    hits.take(8).forEachIndexed { i, (title, link, snippet) ->
+                        append("${i + 1}. $title\n   $link\n")
+                        if (snippet.isNotBlank()) append("   ${snippet.take(300)}\n")
+                    }
+                }.trim()
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            "搜索失败：${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    /** 解析任意一种常见搜索接口返回（AnySearch / OpenAI 风格 / 直接数组）。 */
+    private fun parseSearchHits(text: String): List<Triple<String, String, String>> {
+        val hits = mutableListOf<Triple<String, String, String>>()
+        fun addArray(arr: org.json.JSONArray?) {
+            if (arr == null) return
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val url = o.optString("url", "").ifBlank { o.optString("link", "") }
+                if (url.isBlank()) continue
+                hits.add(Triple(
+                    o.optString("title", "").ifBlank { o.optString("name", "") },
+                    url,
+                    o.optString("snippet", "").ifBlank { o.optString("description", "") }
+                        .ifBlank { o.optString("content", "") }
+                ))
+            }
+        }
+        try {
+            val t = text.trim()
+            if (t.startsWith("[")) { addArray(org.json.JSONArray(t)); return hits }
+            val json = org.json.JSONObject(t)
+            val data = json.opt("data")
+            if (data is org.json.JSONObject) {
+                val code = json.optInt("code", 0)
+                if (code != 0) return hits
+                addArray(data.optJSONArray("results"))
+                if (hits.isEmpty()) addArray(data.optJSONArray("items"))
+            } else if (data is org.json.JSONArray) {
+                addArray(data)
+            }
+            if (hits.isEmpty()) addArray(json.optJSONArray("results"))
+            if (hits.isEmpty()) addArray(json.optJSONArray("items"))
+            if (hits.isEmpty()) addArray(json.optJSONArray("hits"))
+        } catch (e: Exception) {
+            // 解析失败就返回空
+        }
+        return hits
+    }
+
+    // ------------------------------------------------------------ 联网服务提供方
+
+    /** 顶栏/状态里显示的联网搜索提供方名称。 */
+    private fun searchProviderLabel(): String = when (settings.searchProvider) {
+        SearchProvider.CUSTOM -> "第三方（自定义）"
+        SearchProvider.ANYSEARCH -> "AnySearch"
+        else -> "官方（DeepSeek）"
+    }
+
+    /** 是否开启联网搜索（官方用服务端工具，自定义/AnySearch 用本地调接口）。 */
+    private fun webSearchEnabled(): Boolean = settings.webSearch
+
+    /** 「设置 → 联网服务提供方」：官方 / 第三方自定义 / AnySearch。 */
+    private fun showSearchSettings() {
+        val density = resources.displayMetrics.density
+        val dpF = { v: Int -> (v * density).toInt() }
+
+        val scroll = ScrollView(this)
+        val content = LinearLayout(this)
+        content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dpF(20), dpF(8), dpF(20), dpF(8))
+        scroll.addView(content)
+
+        content.addView(text("联网服务提供方", 20f, C_TEXT, bold = true))
+        content.addView(text("选择联网搜索用哪个提供方；官方用 DeepSeek 自带搜索。", 12f, C_TEXT_FAINT).apply {
+            setPadding(dpF(2), dpF(6), dpF(2), dpF(4))
+        })
+
+        // 提供方三选一
+        content.addView(text("网页搜索提供方", 13f, C_TEXT_DIM).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpF(14) }
+        })
+        val providerRow = LinearLayout(this)
+        providerRow.orientation = LinearLayout.HORIZONTAL
+        providerRow.background = rounded(C_BG_INPUT, 12f, C_BORDER)
+        providerRow.setPadding(dpF(4), dpF(4), dpF(4), dpF(4))
+        content.addView(providerRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+
+        var pendingProvider = settings.searchProvider
+        val providerViews = mutableListOf<Pair<TextView, String>>()
+        for (p in listOf(SearchProvider.OFFICIAL, SearchProvider.CUSTOM, SearchProvider.ANYSEARCH)) {
+            val v = TextView(this)
+            v.text = when (p) {
+                SearchProvider.CUSTOM -> "第三方"
+                SearchProvider.ANYSEARCH -> "AnySearch"
+                else -> "官方"
+            }
+            v.textSize = 13f
+            v.gravity = Gravity.CENTER
+            v.setPadding(0, dpF(9), 0, dpF(9))
+            v.isClickable = true
+            providerRow.addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            providerViews.add(v to p)
+        }
+
+        val officialNote = text(
+            "使用 DeepSeek 服务端工具 deepseek_web_search（仅 V4.1 Flash 支持），不额外收费，只消耗模型 token。",
+            12f, C_TEXT_FAINT
+        )
+        officialNote.setPadding(dpF(2), dpF(10), dpF(2), 0)
+        content.addView(officialNote)
+
+        // 第三方自定义
+        val customBox = LinearLayout(this)
+        customBox.orientation = LinearLayout.VERTICAL
+        content.addView(customBox, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(10) })
+        customBox.addView(text("自定义搜索接口地址", 13f, C_TEXT_DIM))
+        val urlInput = EditText(this)
+        urlInput.hint = "https://example.com/search"
+        urlInput.setText(settings.customSearchUrl)
+        urlInput.setSingleLine(true)
+        urlInput.setTextColor(C_TEXT)
+        urlInput.setHintTextColor(C_TEXT_FAINT)
+        urlInput.textSize = 14f
+        urlInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        urlInput.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
+        customBox.addView(urlInput, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+        customBox.addView(text("API Key（可选）", 13f, C_TEXT_DIM).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpF(10) }
+        })
+        val keyInput = EditText(this)
+        keyInput.hint = "sk-..."
+        keyInput.setText(settings.customSearchKey)
+        keyInput.setSingleLine(true)
+        keyInput.setTextColor(C_TEXT)
+        keyInput.setHintTextColor(C_TEXT_FAINT)
+        keyInput.textSize = 14f
+        keyInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        keyInput.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
+        keyInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        customBox.addView(keyInput, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+        customBox.addView(text(
+            "接口约定：POST JSON {\"query\":\"…\",\"max_results\":10}，返回 {\"results\":[{\"title\",\"url\",\"snippet\"}]}；" +
+                    "也兼容 data.results / items / 直接数组。带 Key 时会加 Authorization: Bearer <key>。",
+            11.5f, C_TEXT_FAINT
+        ).apply {
+            setPadding(dpF(2), dpF(6), dpF(2), 0)
+            setLineSpacing(dpF(2).toFloat(), 1f)
+        })
+
+        // AnySearch
+        val anyBox = LinearLayout(this)
+        anyBox.orientation = LinearLayout.VERTICAL
+        content.addView(anyBox, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(10) })
+        anyBox.addView(text("AnySearch API Key（可留空，匿名有试用额度）", 13f, C_TEXT_DIM))
+        val anyKeyInput = EditText(this)
+        anyKeyInput.hint = "as_sk_..."
+        anyKeyInput.setText(settings.anysearchKey)
+        anyKeyInput.setSingleLine(true)
+        anyKeyInput.setTextColor(C_TEXT)
+        anyKeyInput.setHintTextColor(C_TEXT_FAINT)
+        anyKeyInput.textSize = 14f
+        anyKeyInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        anyKeyInput.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
+        anyKeyInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        anyBox.addView(anyKeyInput, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+        anyBox.addView(text("每次返回结果数（1–50，默认 10）", 13f, C_TEXT_DIM).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dpF(10) }
+        })
+        val anyCountInput = EditText(this)
+        anyCountInput.hint = "10"
+        anyCountInput.setText(settings.anysearchMaxResults.toString())
+        anyCountInput.setSingleLine(true)
+        anyCountInput.inputType = InputType.TYPE_CLASS_NUMBER
+        anyCountInput.setTextColor(C_TEXT)
+        anyCountInput.setHintTextColor(C_TEXT_FAINT)
+        anyCountInput.textSize = 14f
+        anyCountInput.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        anyCountInput.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
+        anyBox.addView(anyCountInput, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(6) })
+        anyBox.addView(text(
+            "AnySearch 是第三方搜索服务，这里的接入只作为可选项，不是官方推荐，也不是引流。\n" +
+                    "匿名额度：不填 Key 也能先试用（免费、不用注册），具体次数以 AnySearch 为准；" +
+                    "注册账号并配置 API Key 后每天有 1000 次免费搜索调用，额度用完会提示去控制台配置 Key。\n" +
+                    "搜索接口：https://api.anysearch.com",
+            11.5f, C_TEXT_FAINT
+        ).apply {
+            setPadding(dpF(2), dpF(6), dpF(2), 0)
+            setLineSpacing(dpF(2).toFloat(), 1f)
+        })
+        val anyLink = text("AnySearch 官网：https://anysearch.com（点击打开）", 12.5f, C_ACCENT, bold = true)
+        anyLink.setPadding(dpF(2), dpF(8), dpF(2), 0)
+        anyLink.isClickable = true
+        anyLink.setOnClickListener {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://anysearch.com")))
+            } catch (e: Exception) {
+                Toast.makeText(this, "没有可打开网址的浏览器", Toast.LENGTH_SHORT).show()
+            }
+        }
+        anyBox.addView(anyLink)
+
+        // 测试按钮
+        val testRow = LinearLayout(this)
+        testRow.orientation = LinearLayout.HORIZONTAL
+        testRow.gravity = Gravity.CENTER_VERTICAL
+        content.addView(testRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dpF(14) })
+        val testButton = actionButton("测试搜索", primary = false, compact = true) { }
+        testRow.addView(testButton)
+        fun runTest() {
+            val provider = pendingProvider
+            if (provider == SearchProvider.OFFICIAL) {
+                Toast.makeText(this@MainActivity, "官方搜索在 V4.1 Flash 下直接用，无需测试", Toast.LENGTH_SHORT).show()
+            } else {
+                // 先把输入框写回设置，测试用的是刚填的内容
+                settings.customSearchUrl = urlInput.text.toString()
+                settings.customSearchKey = keyInput.text.toString()
+                settings.anysearchKey = anyKeyInput.text.toString()
+                settings.anysearchMaxResults = anyCountInput.text.toString().toIntOrNull() ?: 10
+                testButton.isEnabled = false
+                setStatus("正在测试搜索…", C_TEXT_DIM)
+                searchClient.search(provider, "DeepSeek", settings,
+                    onSuccess = { result ->
+                        testButton.isEnabled = true
+                        setStatus("连接成功，返回 ${result.hits.size} 条结果", C_OK)
+                    },
+                    onError = { message ->
+                        testButton.isEnabled = true
+                        setStatus("连接失败：$message", C_WARN)
+                    },
+                )
+            }
+        }
+        testButton.setOnClickListener { runTest() }
+
+        fun paintProviders() {
+            for ((v, p) in providerViews) {
+                val on = p == pendingProvider
+                v.setTextColor(if (on) Color.WHITE else C_TEXT_DIM)
+                v.background = if (on) rounded(C_ACCENT, 9f, null) else null
+            }
+            customBox.visibility = if (pendingProvider == SearchProvider.CUSTOM) View.VISIBLE else View.GONE
+            anyBox.visibility = if (pendingProvider == SearchProvider.ANYSEARCH) View.VISIBLE else View.GONE
+            officialNote.visibility = if (pendingProvider == SearchProvider.OFFICIAL) View.VISIBLE else View.GONE
+        }
+        for ((v, p) in providerViews) {
+            v.setOnClickListener {
+                pendingProvider = p
+                paintProviders()
+            }
+        }
+        paintProviders()
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(scroll)
+            .setPositiveButton("保存") { _, _ ->
+                settings.searchProvider = pendingProvider
+                settings.customSearchUrl = urlInput.text.toString()
+                settings.customSearchKey = keyInput.text.toString()
+                settings.anysearchKey = anyKeyInput.text.toString()
+                settings.anysearchMaxResults = anyCountInput.text.toString().toIntOrNull() ?: 10
+                applyModeToUi()
+                refreshSessionCopy()
+                setStatus("联网服务提供方：${searchProviderLabel()}", C_OK)
+            }
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        dialog.show()
+    }
+
     // ------------------------------------------------------------ 思考方式面板
 
     /** 打开「选择思考方式」面板（样式对齐 dsh go 的模型选择）。 */
@@ -2930,6 +3293,7 @@ class MainActivity : Activity() {
         val density = resources.displayMetrics.density
         val dpF = { v: Int -> (v * density).toInt() }
 
+        var dlgRef: AlertDialog? = null
         val content = LinearLayout(this)
         content.orientation = LinearLayout.VERTICAL
         content.setPadding(dpF(20), dpF(8), dpF(20), dpF(8))
@@ -3055,10 +3419,12 @@ class MainActivity : Activity() {
         modelRow.addView(cardFlash, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         modelRow.addView(cardPro, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dpF(8) })
 
-        // 联网搜索开关
+        // 联网搜索：显示当前提供方，点开去设置
         val webRow = LinearLayout(this)
         webRow.orientation = LinearLayout.HORIZONTAL
         webRow.gravity = Gravity.CENTER_VERTICAL
+        webRow.background = rounded(C_BG_INPUT, 10f, C_BORDER)
+        webRow.setPadding(dpF(12), dpF(10), dpF(12), dpF(10))
         deepSeekBox.addView(webRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dpF(14) })
@@ -3066,20 +3432,19 @@ class MainActivity : Activity() {
         val webLabel = LinearLayout(this)
         webLabel.orientation = LinearLayout.VERTICAL
         webRow.addView(webLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        webLabel.addView(text("允许联网搜索", 13.5f, C_TEXT, bold = true))
-        val webHint = text("让 DeepSeek 实时搜索网页（仅 V4.1 Flash 支持）", 11.5f, C_TEXT_FAINT)
-        webLabel.addView(webHint)
+        webLabel.addView(text("联网搜索", 13.5f, C_TEXT, bold = true))
+        webLabel.addView(text("当前：${searchProviderLabel()}（去「设置 → 联网服务提供方」改）", 11.5f, C_TEXT_FAINT))
 
         val webSwitch = android.widget.Switch(this)
         webSwitch.isChecked = settings.webSearch
         webSwitch.setOnCheckedChangeListener { _, checked ->
             settings.webSearch = checked
-            // Pro 模型不支持搜索，切到 Pro 时提示一下
             if (checked && selectedModel != DeepSeekModel.FLASH) {
                 Toast.makeText(this, "联网搜索仅 V4.1 Flash 支持，切到 Flash 才能用", Toast.LENGTH_LONG).show()
             }
         }
         webRow.addView(webSwitch)
+        webRow.setOnClickListener { dlgRef?.dismiss(); showSearchSettings() }
 
         // 思考深度
         val depthTitle = text("思考深度", 13f, C_TEXT_DIM)
@@ -3244,7 +3609,6 @@ class MainActivity : Activity() {
         }
 
         var pendingMode = settings.mode
-        var dlgRef: AlertDialog? = null
 
         fun applyMode(mode: String) {
             pendingMode = mode
@@ -3390,9 +3754,11 @@ class MainActivity : Activity() {
             "并自行核实或咨询专业人士。\n" +
             "4. 本应用与 OpenAI、DeepSeek、Anthropic 等任何公司或产品均无关联，" +
             "「深度思考」字样只是对 AI 产品的戏仿。\n" +
-            "5. 对话与任务只保存在本机；卸载应用或「清空会话」会一并删除，" +
+            "5. 「联网服务提供方」里的第三方接入（含 AnySearch）都只是可选项，与 AnySearch 无任何关联或合作，" +
+            "也不是推荐或引流——只是因为它好用才顺手接进来，是否使用由你决定。\n" +
+            "6. 对话与任务只保存在本机；卸载应用或「清空会话」会一并删除，" +
             "请自行用「导出记录」备份重要内容。\n" +
-            "6. 本软件按 MIT 许可「按原样」提供，不附带任何明示或暗示的担保，" +
+            "7. 本软件按 MIT 许可「按原样」提供，不附带任何明示或暗示的担保，" +
             "作者不对因使用本软件造成的任何后果承担责任。" +
             "如不同意以上条款，请停止使用并卸载。"
 

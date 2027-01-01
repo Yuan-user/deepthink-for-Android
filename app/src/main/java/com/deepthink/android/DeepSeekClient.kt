@@ -79,6 +79,7 @@ class DeepSeekClient(private val settings: AppSettings) {
         question: String,
         historyPairs: List<Pair<String, String>>,
         userContent: Any = question,
+        localSearchTool: Boolean = false,
         onSuccess: (DeepSeekReply) -> Unit,
         onError: (String) -> Unit,
     ) {
@@ -93,7 +94,10 @@ class DeepSeekClient(private val settings: AppSettings) {
         Thread {
             val started = System.nanoTime()
             try {
-                val reply = post(key, model, depth, userContent, historyPairs, null, settings.webSearch)
+                val reply = postWithLocalSearch(
+                    key, model, depth, userContent, historyPairs,
+                    localSearchTool && settings.webSearch, model
+                )
                 if (cancelled) return@Thread
                 val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
                 main.post {
@@ -256,6 +260,154 @@ class DeepSeekClient(private val settings: AppSettings) {
         }
     }
 
+    /**
+     * 带本地搜索工具（function calling）的一轮提问：
+     * 模型返回 tool_calls 时，由本地执行 search 回调（AnySearch / 自定义接口），
+     * 把结果写回 tool 消息再继续请求，直到模型给出最终回答（最多 4 轮）。
+     */
+    private fun postWithLocalSearch(
+        key: String,
+        model: String,
+        depth: String,
+        userContent: Any,
+        historyPairs: List<Pair<String, String>>,
+        useTool: Boolean,
+        modelName: String,
+    ): DeepSeekReply {
+        if (!useTool) {
+            return post(key, model, depth, userContent, historyPairs, null, false)
+        }
+        val messages = JSONArray()
+        for ((q, a) in historyPairs.takeLast(6)) {
+            messages.put(JSONObject().put("role", "user").put("content", q))
+            messages.put(JSONObject().put("role", "assistant").put("content", a))
+        }
+        messages.put(JSONObject().put("role", "user").put("content", userContent))
+
+        var lastReasoning: String? = null
+        var lastUsage: TokenUsage? = null
+        for (round in 0 until MAX_TOOL_ROUNDS) {
+            val body = JSONObject()
+                .put("model", model)
+                .put("messages", messages)
+                .put("stream", false)
+                .put(
+                    "tools",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("type", "function")
+                            .put(
+                                "function",
+                                JSONObject()
+                                    .put("name", LOCAL_SEARCH_TOOL)
+                                    .put(
+                                        "description",
+                                        "搜索互联网获取最新信息，返回网页标题、链接和摘要。需要实时信息时调用。"
+                                    )
+                                    .put(
+                                        "parameters",
+                                        JSONObject()
+                                            .put("type", "object")
+                                            .put(
+                                                "properties",
+                                                JSONObject().put(
+                                                    "query",
+                                                    JSONObject()
+                                                        .put("type", "string")
+                                                        .put("description", "搜索关键词")
+                                                )
+                                            )
+                                            .put("required", JSONArray().put("query"))
+                                    )
+                            )
+                    )
+                )
+            if (ThinkingDepth.disabled(depth)) {
+                body.put("thinking", JSONObject().put("type", "disabled"))
+            } else {
+                ThinkingDepth.toReasoningEffort(depth)?.let { body.put("reasoning_effort", it) }
+            }
+            val json = requestJson(key, body)
+            val choice = json.optJSONArray("choices")?.optJSONObject(0)
+                ?: throw ApiException("返回格式不对，没有 choices")
+            val message = choice.optJSONObject("message")
+                ?: throw ApiException("返回格式不对，没有 message")
+            parseUsage(json)?.let { lastUsage = it }
+            message.optString("reasoning_content", "").trim().ifEmpty { null }?.let { lastReasoning = it }
+            val toolCalls = message.optJSONArray("tool_calls")
+            if (toolCalls == null || toolCalls.length() == 0) {
+                val content = message.optString("content", "").trim()
+                if (content.isEmpty()) throw ApiException("返回了空内容")
+                return DeepSeekReply(content, lastReasoning, 0.0, lastUsage)
+            }
+            messages.put(message)
+            for (i in 0 until toolCalls.length()) {
+                val call = toolCalls.optJSONObject(i) ?: continue
+                val id = call.optString("id", "")
+                val function = call.optJSONObject("function")
+                val name = function?.optString("name", "") ?: ""
+                val args = function?.optString("arguments", "") ?: ""
+                val query = try {
+                    JSONObject(args).optString("query", "")
+                } catch (e: Exception) {
+                    ""
+                }
+                val output = if (name == LOCAL_SEARCH_TOOL && query.isNotBlank()) {
+                    searchToolRunner?.invoke(query) ?: "搜索工具不可用"
+                } else {
+                    "未知工具：$name"
+                }
+                messages.put(
+                    JSONObject()
+                        .put("role", "tool")
+                        .put("tool_call_id", id)
+                        .put("content", output)
+                )
+            }
+        }
+        // 超过轮数上限还没给最终回答时，要求模型直接回答
+        val finalBody = JSONObject()
+            .put("model", model)
+            .put("messages", messages)
+            .put("stream", false)
+        val json = requestJson(key, finalBody)
+        val message = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+            ?: throw ApiException("返回格式不对，没有 message")
+        val content = message.optString("content", "").trim()
+        if (content.isEmpty()) throw ApiException("返回了空内容")
+        return DeepSeekReply(content, message.optString("reasoning_content", "").trim().ifEmpty { null }, 0.0, parseUsage(json) ?: lastUsage)
+    }
+
+    /** 发一次请求并拿到 JSON（带连接复用与取消检查）。 */
+    private fun requestJson(key: String, body: JSONObject): JSONObject {
+        val connection = (URL(ENDPOINT).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 180_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Authorization", "Bearer $key")
+        }
+        activeConnection = connection
+        try {
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            if (cancelled) throw CancelledException()
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val text = stream?.let {
+                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText()
+            } ?: ""
+            if (code !in 200..299) throw ApiException(httpErrorMessage(code, text))
+            return JSONObject(text)
+        } finally {
+            connection.disconnect()
+            if (activeConnection === connection) activeConnection = null
+        }
+    }
+
+    /** 同步执行一次搜索（在后台线程里调用，由 MainActivity 注入）。 */
+    var searchToolRunner: ((query: String) -> String)? = null
+
     /** 用户取消请求时抛出。 */
     class CancelledException : Exception("已取消")
 
@@ -290,6 +442,8 @@ class DeepSeekClient(private val settings: AppSettings) {
     class ApiException(message: String) : Exception(message)
 
     companion object {
+        private const val LOCAL_SEARCH_TOOL = "web_search"
+        private const val MAX_TOOL_ROUNDS = 4
         private const val ENDPOINT = "https://api.deepseek.com/chat/completions"
         private const val BALANCE_ENDPOINT = "https://api.deepseek.com/user/balance"
     }

@@ -42,6 +42,7 @@ class ChannelClient(private val settings: AppSettings) {
         question: String,
         historyPairs: List<Pair<String, String>>,
         userContent: Any = question,
+        localSearchTool: Boolean = false,
         onSuccess: (DeepSeekReply) -> Unit,
         onError: (String) -> Unit,
     ) {
@@ -58,7 +59,7 @@ class ChannelClient(private val settings: AppSettings) {
             try {
                 val reply = request(
                     baseUrl, key, model, settings.channelProtocol, settings.channelHeaders,
-                    question, userContent, historyPairs
+                    question, userContent, historyPairs, localSearchTool
                 )
                 if (cancelled) return@Thread
                 val elapsed = (System.nanoTime() - started) / 1_000_000_000.0
@@ -118,6 +119,9 @@ class ChannelClient(private val settings: AppSettings) {
         }.start()
     }
 
+    /** 本地搜索执行器（在后台线程里同步执行，由 MainActivity 注入）。 */
+    var searchRunner: ((query: String) -> String)? = null
+
     private fun request(
         baseUrl: String,
         key: String,
@@ -127,6 +131,7 @@ class ChannelClient(private val settings: AppSettings) {
         question: String,
         userContent: Any,
         historyPairs: List<Pair<String, String>>,
+        localSearchTool: Boolean = false,
     ): DeepSeekReply {
         val path = when (protocol) {
             ChannelProtocol.ANTHROPIC -> "/messages"
@@ -152,11 +157,120 @@ class ChannelClient(private val settings: AppSettings) {
             messages.put(JSONObject().put("role", "user").put("content", userContent))
             body.put("messages", messages)
         }
+        if (localSearchTool) {
+            // 从“多轮工具调用”里只取第一条用户消息作为问题，后面通过工具循环处理
+            // 这里用最通用的 method：先按普通请求发，若返回 tool_calls 则继续循环
+            return requestWithSearchTool(
+                baseUrl, key, model, protocol, headers,
+                body, userContent, historyPairs, path
+            )
+        }
         body.put("stream", false)
         if (protocol == ChannelProtocol.ANTHROPIC) {
             body.put("max_tokens", 4096)
         }
 
+        val text = postChannelJson(baseUrl, key, protocol, headers, body, path)
+        return parseResponse(protocol, text)
+    }
+
+    /** 带本地搜索工具的多轮请求：模型要求调用 web_search 时本地执行并回填。 */
+    private fun requestWithSearchTool(
+        baseUrl: String,
+        key: String,
+        model: String,
+        protocol: String,
+        headers: String,
+        body: JSONObject,
+        userContent: Any,
+        historyPairs: List<Pair<String, String>>,
+        path: String,
+    ): DeepSeekReply {
+        // 不支持工具协议的实现就直接普通请求
+        val runner = searchRunner ?: return request(
+            baseUrl, key, model, protocol, headers, "", userContent, historyPairs, false
+        )
+        val toolDef: JSONObject = when (protocol) {
+            ChannelProtocol.ANTHROPIC -> JSONObject()
+                .put("name", SEARCH_TOOL)
+                .put("description", "搜索互联网获取最新信息，返回网页标题、链接和摘要。")
+                .put(
+                    "input_schema",
+                    JSONObject()
+                        .put("type", "object")
+                        .put("properties", JSONObject().put(
+                            "query", JSONObject().put("type", "string").put("description", "搜索关键词")
+                        ))
+                        .put("required", JSONArray().put("query"))
+                )
+            ChannelProtocol.RESPONSES -> JSONObject()
+                .put("type", "function")
+                .put("name", SEARCH_TOOL)
+                .put("description", "搜索互联网获取最新信息，返回网页标题、链接和摘要。")
+                .put(
+                    "parameters",
+                    JSONObject()
+                        .put("type", "object")
+                        .put("properties", JSONObject().put(
+                            "query", JSONObject().put("type", "string").put("description", "搜索关键词")
+                        ))
+                        .put("required", JSONArray().put("query"))
+                )
+            else -> JSONObject()
+                .put("type", "function")
+                .put(
+                    "function",
+                    JSONObject()
+                        .put("name", SEARCH_TOOL)
+                        .put("description", "搜索互联网获取最新信息，返回网页标题、链接和摘要。")
+                        .put(
+                            "parameters",
+                            JSONObject()
+                                .put("type", "object")
+                                .put("properties", JSONObject().put(
+                                    "query", JSONObject().put("type", "string").put("description", "搜索关键词")
+                                ))
+                                .put("required", JSONArray().put("query"))
+                        )
+                )
+        }
+
+        var currentBody = body
+        var toolOutcome: String? = null
+        for (round in 0 until MAX_TOOL_ROUNDS) {
+            val requestBody = JSONObject(currentBody.toString())
+            requestBody.put("tools", JSONArray().put(toolDef))
+            val text = postChannelJson(baseUrl, key, protocol, headers, requestBody, path)
+            val json = JSONObject(text)
+            val toolCall = extractToolCall(protocol, json)
+            if (toolCall == null) {
+                return parseResponse(protocol, text)
+            }
+            val (callId, query) = toolCall
+            if (query.isBlank()) {
+                toolOutcome = "搜索关键词为空"
+            } else {
+                toolOutcome = runner(query)
+            }
+            // 把模型消息 + 工具结果写回下一轮请求
+            currentBody = appendToolResult(currentBody, protocol, json, callId, toolOutcome ?: "")
+        }
+        // 超过轮数限制：最后再问一次；仍要求模型调用工具时，把已拿到的结果整理成文字
+        val finalBody = JSONObject(currentBody.toString())
+        finalBody.put("tools", JSONArray().put(toolDef))
+        val finalText = postChannelJson(baseUrl, key, protocol, headers, finalBody, path)
+        if (extractToolCall(protocol, JSONObject(finalText)) == null) {
+            return parseResponse(protocol, finalText)
+        }
+        if (toolOutcome.isNullOrBlank()) throw ApiException("模型一直要求调用搜索工具，没有得到最终回答")
+        return DeepSeekReply(toolOutcome, null, 0.0, null)
+    }
+
+    /** 发一次 JSON 请求到渠道接口，返回响应文本。 */
+    private fun postChannelJson(
+        baseUrl: String, key: String, protocol: String, headers: String,
+        body: JSONObject, path: String,
+    ): String {
         val connection = (URL(endpoint(baseUrl, path)).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
@@ -171,22 +285,110 @@ class ChannelClient(private val settings: AppSettings) {
             }
             applyHeaders(this, headers)
         }
-
         activeConnection = connection
         try {
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             if (cancelled) throw CancelledException()
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val text = stream?.let {
-                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText()
-            } ?: ""
+            val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() } ?: ""
             if (code !in 200..299) throw ApiException(httpErrorMessage(code, text))
-            return parseResponse(protocol, text)
+            return text
         } finally {
             connection.disconnect()
             if (activeConnection === connection) activeConnection = null
         }
+    }
+
+    /** 从响应里取第一个工具调用（查询词），没有返回 null。 */
+    private fun extractToolCall(protocol: String, json: JSONObject): Pair<String, String>? {
+        when (protocol) {
+            ChannelProtocol.ANTHROPIC -> {
+                val blocks = json.optJSONArray("content") ?: return null
+                for (i in 0 until blocks.length()) {
+                    val b = blocks.optJSONObject(i) ?: continue
+                    if (b.optString("type", "") == "tool_use") {
+                        val input = b.optJSONObject("input")
+                        return b.optString("id", "") to (input?.optString("query", "") ?: "")
+                    }
+                }
+                return null
+            }
+            ChannelProtocol.RESPONSES -> {
+                val output = json.optJSONArray("output") ?: return null
+                for (i in 0 until output.length()) {
+                    val item = output.optJSONObject(i) ?: continue
+                    if (item.optString("type", "") == "function_call") {
+                        val args = item.optString("arguments", "")
+                        val q = try { JSONObject(args).optString("query", "") } catch (e: Exception) { "" }
+                        return item.optString("call_id", item.optString("id", "")) to q
+                    }
+                }
+                return null
+            }
+            else -> {
+                val choice = json.optJSONArray("choices")?.optJSONObject(0) ?: return null
+                val message = choice.optJSONObject("message") ?: return null
+                val calls = message.optJSONArray("tool_calls") ?: return null
+                val call = calls.optJSONObject(0) ?: return null
+                val q = try {
+                    JSONObject(call.optJSONObject("function")?.optString("arguments", "") ?: "").optString("query", "")
+                } catch (e: Exception) { "" }
+                return call.optString("id", "") to q
+            }
+        }
+    }
+
+    /** 把「模型调用工具的回复 + 工具结果」追加到请求体里。 */
+    private fun appendToolResult(
+        body: JSONObject, protocol: String, response: JSONObject,
+        callId: String, output: String,
+    ): JSONObject {
+        val next = JSONObject(body.toString())
+        when (protocol) {
+            ChannelProtocol.ANTHROPIC -> {
+                val messages = next.optJSONArray("messages") ?: JSONArray()
+                // 模型侧：把原 assistant 的 content 块（含 tool_use）原样保留，
+                // 再在 user 消息里回传 tool_result
+                val assistant = JSONArray()
+                response.optJSONArray("content")?.let { blocks ->
+                    for (i in 0 until blocks.length()) {
+                        blocks.optJSONObject(i)?.let { assistant.put(it) }
+                    }
+                }
+                messages.put(JSONObject().put("role", "assistant").put("content", assistant))
+                messages.put(
+                    JSONObject().put("role", "user").put(
+                        "content", JSONArray().put(
+                            JSONObject().put("type", "tool_result").put("tool_use_id", callId)
+                                .put("content", output)
+                        )
+                    )
+                )
+                next.put("messages", messages)
+            }
+            ChannelProtocol.RESPONSES -> {
+                val input = next.optJSONArray("input") ?: JSONArray()
+                input.put(JSONObject().put("role", "user").put(
+                    "content", JSONArray().put(
+                        JSONObject().put("type", "function_call_output").put("call_id", callId)
+                            .put("output", output)
+                    )
+                ))
+                next.put("input", input)
+            }
+            else -> {
+                val messages = next.optJSONArray("messages") ?: JSONArray()
+                val choice = response.optJSONArray("choices")?.optJSONObject(0)
+                val message = choice?.optJSONObject("message")
+                if (message != null) messages.put(message)
+                messages.put(
+                    JSONObject().put("role", "tool").put("tool_call_id", callId).put("content", output)
+                )
+                next.put("messages", messages)
+            }
+        }
+        return next
     }
 
     /** 解析三种协议的返回，统一成 DeepSeekReply。 */
@@ -288,4 +490,9 @@ class ChannelClient(private val settings: AppSettings) {
     class CancelledException : Exception("已取消")
 
     class ApiException(message: String) : Exception(message)
+
+    companion object {
+        private const val SEARCH_TOOL = "web_search"
+        private const val MAX_TOOL_ROUNDS = 4
+    }
 }
